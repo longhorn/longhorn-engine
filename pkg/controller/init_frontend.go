@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
+	lhnet "github.com/longhorn/go-common-libs/net"
 	devtypes "github.com/longhorn/go-iscsi-helper/types"
+
 	"github.com/longhorn/longhorn-engine/pkg/frontend/rest"
 	"github.com/longhorn/longhorn-engine/pkg/frontend/socket"
 	"github.com/longhorn/longhorn-engine/pkg/frontend/tgt"
 	"github.com/longhorn/longhorn-engine/pkg/types"
-	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -25,16 +28,19 @@ const (
 	additionalBufferTimeout = 30 * time.Second
 )
 
-func NewFrontend(frontendType string, iscsiTargetRequestTimeout time.Duration) (types.Frontend, error) {
+// NewFrontend creates the frontend. The family sets the IP family of the
+// portal that a new tgt-blockdev iSCSI login uses. Other frontends ignore the
+// family.
+func NewFrontend(frontendType string, iscsiTargetRequestTimeout time.Duration, family lhnet.IPFamily) (types.Frontend, error) {
 	switch frontendType {
 	case "rest":
 		return rest.New(), nil
 	case "socket":
 		return socket.New(), nil
 	case devtypes.FrontendTGTBlockDev:
-		return tgt.New(devtypes.FrontendTGTBlockDev, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout), nil
+		return tgt.New(devtypes.FrontendTGTBlockDev, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout, family), nil
 	case devtypes.FrontendTGTISCSI:
-		return tgt.New(devtypes.FrontendTGTISCSI, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout), nil
+		return tgt.New(devtypes.FrontendTGTISCSI, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout, family), nil
 	default:
 		return nil, fmt.Errorf("unsupported frontend type: %v", frontendType)
 	}
