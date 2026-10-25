@@ -11,9 +11,12 @@ import (
 
 	. "gopkg.in/check.v1"
 
-	diskutil "github.com/longhorn/longhorn-engine/pkg/util/disk"
+	lhnet "github.com/longhorn/go-common-libs/net"
 
+	"github.com/longhorn/longhorn-engine/pkg/frontend/tgt"
 	"github.com/longhorn/longhorn-engine/pkg/types"
+
+	diskutil "github.com/longhorn/longhorn-engine/pkg/util/disk"
 )
 
 func Test(t *testing.T) { TestingT(t) }
@@ -1164,4 +1167,31 @@ func (s *TestSuite) TestAlignedWriteWaitsForUnalignedWriteInWOMode(c *C) {
 	<-unalignedDone
 	<-alignedDone
 	c.Assert(len(store.writes), Equals, 2)
+}
+
+// TestNewController checks that the controller keeps the IP family on startup
+// and on live upgrade, and that StartFrontend creates the frontend again with
+// the same family.
+func (s *TestSuite) TestNewController(c *C) {
+	timeout := 542 * time.Second
+	for _, family := range []lhnet.IPFamily{lhnet.IPFamilyUnspecified, lhnet.IPFamilyIPv4, lhnet.IPFamilyIPv6} {
+		for _, name := range []string{types.EngineFrontendBlockDev, types.EngineFrontendISCSI} {
+			startup, err := NewFrontend(name, timeout, family)
+			c.Assert(err, IsNil)
+			want := tgt.New(name, defaultScsiTimeout, defaultIscsiAbortTimeout, timeout, family)
+			for _, upgrade := range []bool{false, true} {
+				comment := Commentf("family %q, frontend %s, upgrade %v", family, name, upgrade)
+				controller := NewController("volume", nil, startup, upgrade, false, false, false,
+					timeout, 8*time.Second, 16*time.Second, types.DataServerProtocolTCP, 5, 250, 0, 5, family)
+				c.Assert(controller.ipFamily, Equals, family, comment)
+				c.Assert(controller.frontend, Equals, startup, comment)
+				c.Assert(controller.isUpgrade, Equals, upgrade, comment)
+				// Emulate a fully stopped frontend. With no replicas,
+				// StartFrontend configures it without any host/iSCSI operations.
+				controller.frontend = nil
+				c.Assert(controller.StartFrontend(name), IsNil, comment)
+				c.Assert(controller.frontend, DeepEquals, want, comment)
+			}
+		}
+	}
 }
