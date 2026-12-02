@@ -1413,9 +1413,10 @@ func (r *Replica) UnmapAt(length uint32, offset int64) (n int, err error) {
 					return 0, errors.Wrapf(err, "failed to mark snapshot disk %v as removed before unmap", disk.Name)
 				}
 			}
-			if disk.Removed {
-				unmappableDisks = append(unmappableDisks, r.diskPath(disk.Name))
+			if !disk.Removed {
+				break
 			}
+			unmappableDisks = append(unmappableDisks, r.diskPath(disk.Name))
 		}
 		r.info.Dirty = true
 		return r.volume.UnmapAt(unmappableDisks, length, offset)
