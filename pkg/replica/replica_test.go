@@ -1387,3 +1387,81 @@ func (s *TestSuite) TestUnmap(c *C) {
 	c.Assert(err, IsNil)
 	c.Assert(ret, Equals, 0)
 }
+
+func (s *TestSuite) TestUnmapDoesNotPunchLiveSnapshot(c *C) {
+	dir, err := os.MkdirTemp("", "replica")
+	c.Assert(err, IsNil)
+	defer func() {
+		errRemove := os.RemoveAll(dir)
+		c.Assert(errRemove, IsNil)
+	}()
+
+	// Snapshot removal during unmap is disabled (the default).
+	r, err := New(context.Background(), 8*b, b, dir, nil, false, false, 250, 0, false, false, types.ReplicaStateInitial, 8*b, "")
+	c.Assert(err, IsNil)
+	defer func() {
+		errClose := r.Close()
+		c.Assert(errClose, IsNil)
+	}()
+
+	buf := make([]byte, b)
+	fill(buf, 1)
+	_, err = r.WriteAt(buf, 0)
+	c.Assert(err, IsNil)
+	now := getNow()
+	err = r.Snapshot("000", true, now, nil)
+	c.Assert(err, IsNil)
+
+	fill(buf, 2)
+	_, err = r.WriteAt(buf, 0)
+	c.Assert(err, IsNil)
+	err = r.Snapshot("001", true, now, nil)
+	c.Assert(err, IsNil)
+
+	fill(buf, 3)
+	_, err = r.WriteAt(buf, 0)
+	c.Assert(err, IsNil)
+	err = r.Snapshot("002", true, now, nil)
+	c.Assert(err, IsNil)
+
+	fill(buf, 4)
+	_, err = r.WriteAt(buf, 0)
+	c.Assert(err, IsNil)
+
+	err = r.MarkDiskAsRemoved("000")
+	c.Assert(err, IsNil)
+	err = r.MarkDiskAsRemoved("002")
+	c.Assert(err, IsNil)
+	c.Assert(r.diskData["volume-snap-000.img"].Removed, Equals, true)
+	c.Assert(r.diskData["volume-snap-001.img"].Removed, Equals, false)
+	c.Assert(r.diskData["volume-snap-002.img"].Removed, Equals, true)
+
+	_, err = r.UnmapAt(uint32(b), 0)
+	c.Assert(err, IsNil)
+
+	got := make([]byte, b)
+	expected := make([]byte, b)
+
+	// Live snap-001 must still contain value 2. A hole punched into this
+	// file is the data-corruption bug: the unmap path list skipped this
+	// live disk but still appended the older removed snap-000, so
+	// diffDisk.UnmapAt punched by chain position into snap-001.
+	readReplicaDiskPrefix(c, r, "volume-snap-001.img", got)
+	fill(expected, 2)
+	byteEquals(c, expected, got)
+
+	readReplicaDiskPrefix(c, r, "volume-snap-000.img", got)
+	fill(expected, 1)
+	byteEquals(c, expected, got)
+}
+
+func readReplicaDiskPrefix(c *C, r *Replica, name string, buf []byte) {
+	f, err := os.Open(r.diskPath(name))
+	c.Assert(err, IsNil)
+	defer func() {
+		c.Assert(f.Close(), IsNil)
+	}()
+	n, err := f.ReadAt(buf, 0)
+	c.Assert(err, IsNil)
+	c.Assert(n, Equals, len(buf))
+}
