@@ -49,6 +49,7 @@ buildx-machine:
 # - TAG: image tag
 # - TARGET_PLATFORMS: optional, to be passed for buildx's --platform option
 # - IID_FILE_FLAG: optional, options to generate image ID file
+# - METADATA_FILE: optional, path of the metadata file of workflow-manifest-image; the workflow reads the digest of the image index from it to sign the image
 .PHONY: workflow-image-build-push workflow-image-build-push-secure workflow-manifest-image
 workflow-image-build-push: buildx-machine
 	MACHINE=$(MACHINE) PUSH='true' IMAGE_NAME=$(PROJECT) bash scripts/package
@@ -57,7 +58,7 @@ workflow-image-build-push-secure: buildx-machine
 workflow-manifest-image:
 	docker pull --platform linux/amd64 ${REPO}/longhorn-engine:${TAG}-amd64
 	docker pull --platform linux/arm64 ${REPO}/longhorn-engine:${TAG}-arm64
-	docker buildx imagetools create -t ${REPO}/longhorn-engine:${TAG} \
+	docker buildx imagetools create $(if $(METADATA_FILE),--metadata-file "$(METADATA_FILE)") -t ${REPO}/longhorn-engine:${TAG} \
 	  ${REPO}/longhorn-engine:${TAG}-amd64 \
 	  ${REPO}/longhorn-engine:${TAG}-arm64
 
