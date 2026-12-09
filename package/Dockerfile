@@ -1,4 +1,4 @@
-FROM registry.suse.com/bci/bci-base:15.7@sha256:8cd100ae2ec5ab23d6ec7aa1c0fe2dc30ca852c609406097797c9d298b7decdd AS builder
+FROM registry.suse.com/bci/bci-base:15.7@sha256:ae5e41724bc6ebc30d641e509a06f62807aa7799259debad7c4f06cd7b1008c6 AS builder
 
 ARG ARCH=amd64
 ARG SRC_BRANCH=master
@@ -38,7 +38,7 @@ RUN GRPC_HEALTH_PROBE_DOWNLOAD_URL=$(wget -qO- https://api.github.com/repos/grpc
     wget ${GRPC_HEALTH_PROBE_DOWNLOAD_URL} -O /usr/local/bin/grpc_health_probe && \
     chmod +x /usr/local/bin/grpc_health_probe
 
-FROM registry.suse.com/bci/bci-base:15.7@sha256:8cd100ae2ec5ab23d6ec7aa1c0fe2dc30ca852c609406097797c9d298b7decdd AS release
+FROM registry.suse.com/bci/bci-base:15.7@sha256:ae5e41724bc6ebc30d641e509a06f62807aa7799259debad7c4f06cd7b1008c6 AS release
 
 ARG ARCH=amd64
 
