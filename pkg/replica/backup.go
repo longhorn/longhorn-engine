@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 
 	btypes "github.com/longhorn/backupstore/types"
 	butil "github.com/longhorn/backupstore/util"
@@ -30,6 +32,102 @@ type BackupStatus struct {
 	State         ProgressState
 	IsIncremental bool
 	IsOpened      bool
+
+	// snapshotChain is the baseline of the snapshot files of the opened
+	// chain. It is set in OpenSnapshot and does not change until
+	// CloseSnapshot.
+	snapshotChain []snapshotChainFile
+}
+
+// snapshotChainFile is the identity of one snapshot file of the backup chain
+// (longhorn/longhorn#14724). The baseline comes from fstat on the descriptor
+// that the backup reads, so it describes the file that gives the data. The
+// check uses stat on the path, so it also finds a file that was removed or
+// replaced by another inode at that path.
+type snapshotChainFile struct {
+	path  string
+	inode uint64
+	mtime unix.Timespec
+}
+
+// recordSnapshotChain returns the baseline of each snapshot file of the chain
+// of r, from the head (the backed-up snapshot) down to the oldest snapshot.
+// The backing file is not included.
+func recordSnapshotChain(r *Replica) ([]snapshotChainFile, error) {
+	first := 1
+	if r.info.BackingFile != nil {
+		first = 2
+	}
+
+	chain := make([]snapshotChainFile, 0, max(len(r.activeDiskData)-first, 0))
+	for i := len(r.activeDiskData) - 1; i >= first; i-- {
+		filePath := r.diskPath(r.activeDiskData[i].Name)
+		var st unix.Stat_t
+		if err := unix.Fstat(int(r.volume.files[i].Fd()), &st); err != nil {
+			return nil, errors.Wrapf(err, "failed to get the status of snapshot file %v", filePath)
+		}
+		chain = append(chain, snapshotChainFile{path: filePath, inode: st.Ino, mtime: st.Mtim})
+	}
+	return chain, nil
+}
+
+// checkSnapshotChain returns an error when a snapshot file of the chain does
+// not exist at its path, has another inode, or has another mtime than in the
+// baseline.
+func checkSnapshotChain(chain []snapshotChainFile) error {
+	for _, f := range chain {
+		var st unix.Stat_t
+		err := unix.Stat(f.path, &st)
+
+		var change string
+		switch {
+		case errors.Is(err, unix.ENOENT):
+			change = "the file does not exist"
+		case err != nil:
+			return errors.Wrapf(err, "failed to check snapshot file %v of the backup chain", f.path)
+		case st.Ino != f.inode:
+			change = fmt.Sprintf("the inode changed from %v to %v", f.inode, st.Ino)
+		case st.Mtim != f.mtime:
+			change = fmt.Sprintf("the mtime changed from %v to %v", formatTimespec(f.mtime), formatTimespec(st.Mtim))
+		default:
+			continue
+		}
+		return fmt.Errorf("snapshot file %v of the backup chain changed during the backup (%v); "+
+			"a snapshot deletion, purge, or trim during the backup is the possible cause, run the backup again", f.path, change)
+	}
+	return nil
+}
+
+func formatTimespec(ts unix.Timespec) string {
+	return time.Unix(ts.Unix()).UTC().Format(time.RFC3339Nano)
+}
+
+// checkSnapshotNotRemoved returns an error when the backed-up snapshot id of r
+// is marked as removed in its metadata file on the disk.
+//
+// The baseline of recordSnapshotChain describes the files after the backup
+// opened them, so it cannot show a change that occurred before that. A writer
+// changes the data of a snapshot file only after it marks the snapshot as
+// removed and saves the mark in the metadata file: a purge (coalesce or prune)
+// and a trim (UnmapAt, which can also set the mark itself) all do this. For
+// this reason, the mark is read again from the disk after the baseline, not
+// taken from the metadata that NewReadOnly read before the baseline. When the
+// snapshot is not marked as removed now, its data did not change before the
+// baseline, and checkSnapshotChain finds every later change.
+//
+// The older files of the chain need no such check: a prune or a trim changes
+// only the removed files above the newest file that is not removed, and a
+// coalesce into an older removed file keeps the data that the snapshot shows.
+func checkSnapshotNotRemoved(r *Replica, id string) error {
+	var meta disk
+	if err := r.unmarshalFile(id+diskutil.DiskMetadataSuffix, &meta); err != nil {
+		return errors.Wrapf(err, "failed to read the metadata of snapshot file %v", r.diskPath(id))
+	}
+	if meta.Removed {
+		return fmt.Errorf("cannot back up snapshot file %v: the snapshot is marked as removed, "+
+			"so a purge or trim can have changed its data before the backup started", r.diskPath(id))
+	}
+	return nil
 }
 
 func NewBackup(name, volumeID, snapID string, backingFile *backingfile.BackingFile) *BackupStatus {
@@ -105,10 +203,22 @@ func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
 		return err
 	}
 
+	chain, err := recordSnapshotChain(r)
+	if err == nil {
+		err = checkSnapshotNotRemoved(r, id)
+	}
+	if err != nil {
+		if errClose := r.Close(); errClose != nil {
+			logrus.WithError(errClose).Warnf("Failed to close snapshot %v after the failure to check the backup chain", id)
+		}
+		return err
+	}
+
 	rb.replica = r
 	rb.volumeID = volumeID
 	rb.SnapshotID = id
 	rb.IsOpened = true
+	rb.snapshotChain = chain
 
 	return nil
 }
@@ -138,8 +248,10 @@ func (rb *BackupStatus) ReadSnapshot(snapID, volumeID string, start int64, data 
 		return err
 	}
 
-	_, err := rb.replica.ReadAt(data, start)
-	return err
+	if _, err := rb.replica.ReadAt(data, start); err != nil {
+		return err
+	}
+	return checkSnapshotChain(rb.snapshotChain)
 }
 
 func (rb *BackupStatus) CloseSnapshot(snapID, volumeID string) error {
@@ -158,6 +270,7 @@ func (rb *BackupStatus) CloseSnapshot(snapID, volumeID string) error {
 
 	rb.replica = nil
 	rb.IsOpened = false
+	rb.snapshotChain = nil
 
 	return err
 }
@@ -173,6 +286,7 @@ func (rb *BackupStatus) CompareSnapshot(snapID, compareSnapID, volumeID string, 
 		rb.lock.Unlock()
 		return nil, err
 	}
+	chain := rb.snapshotChain
 	rb.lock.Unlock()
 
 	rb.replica.Lock()
@@ -212,6 +326,10 @@ func (rb *BackupStatus) CompareSnapshot(snapID, compareSnapID, volumeID string, 
 				mappings.Mappings = append(mappings.Mappings, mapping)
 			}
 		}
+	}
+
+	if err := checkSnapshotChain(chain); err != nil {
+		return nil, err
 	}
 
 	return mappings, nil
