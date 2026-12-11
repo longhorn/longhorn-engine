@@ -12,6 +12,10 @@ github.com/Azure/azure-sdk-for-go/sdk/storage/internal v0.1.0 h1:X/bTwe0qpvmvPPu
 github.com/Azure/azure-sdk-for-go/sdk/storage/internal v0.1.0/go.mod h1:+kX7ahyFelQ42F3RScM2CFgHJljp0phc/FieKLYVpFI=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0 h1:Nljr4q1GRA/5vCrMONS+g4u4LRHNgOXVSh3O43J2CnI=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0/go.mod h1:Y33QHnf0FfdVewFFISOGe20mkZbxX4H839o955/PoeI=
+github.com/COLDTURNIP/longhorn-go-common-libs v0.0.0-20261210071359-64fa03ef2905 h1:JuSMit2BUIPOdZY9ZOjw/WmIFhhqAF//wDqitH4GxtI=
+github.com/COLDTURNIP/longhorn-go-common-libs v0.0.0-20261210071359-64fa03ef2905/go.mod h1:qBOb4jVFw+OwVX7crD9N0Aa+iFtrfk+ZaKJyFpe9FNQ=
+github.com/COLDTURNIP/longhorn-go-iscsi-helper v0.0.0-20261211061010-cf39c9b8fbed h1:RqQKxbx6dZ6hdcuHiJbme1ommtcKd6vXgg5/Lfc2Nzw=
+github.com/COLDTURNIP/longhorn-go-iscsi-helper v0.0.0-20261211061010-cf39c9b8fbed/go.mod h1:noQMnG0cV+hHyfyz/hjSjta8TulNgnXnyHGo6Aeeojo=
 github.com/andybalholm/brotli v1.2.2 h1:HzTuoo2ErYQqf5qvcJInB8uvqSVxRttzkFexPWtnceM=
 github.com/andybalholm/brotli v1.2.2/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/apache/arrow-go/v18 v18.7.0 h1:Vw/i+cJyebUofT7JlqFpe65LrmwxULn166jjwStM4HY=
@@ -137,10 +141,6 @@ github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9 h1:emWuiCpUcHWwOnnCMFSWcksKuga5PXgNbuudp9z/R8s=
 github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9/go.mod h1:+9Rq12i6DY3iMnwMIVMV3/iaqd6+36bxVQZGeeduXQM=
-github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1 h1:NfKFCNFsGaeyAZDlE2cVpEw2wY3khV9MDGhf66iSskw=
-github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1/go.mod h1:Jfdw0VI/E9V3O2OwZ/IE2BPOLpkvANi9oz+VSMTyv60=
-github.com/longhorn/go-iscsi-helper v0.0.0-20261111091915-a9bc4284e8cf h1:yc32uQG2aLr/SVlPwlCAcMG9BX3SHvGVYooUak5cIQ0=
-github.com/longhorn/go-iscsi-helper v0.0.0-20261111091915-a9bc4284e8cf/go.mod h1:3BEiRrrNXUWmHxuiw+ZPkDFja5OVBm1n8BYidb2hQYs=
 github.com/longhorn/sparse-tools v0.0.0-20261022004111-a7caacc40965 h1:082mjqY6STBnO4SEN7DBG+NubfUeyMlgwEQhOxC6T1o=
 github.com/longhorn/sparse-tools v0.0.0-20261022004111-a7caacc40965/go.mod h1:d8l9nyC8No3PIfYHwZunnBj88y5M4sDM+h6uZyTtaNk=
 github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf h1:yY4WuDKME+/QCn2YL+k32A+z0jQl0GClYQUOdGH5NZk=
