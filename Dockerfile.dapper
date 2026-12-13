@@ -1,6 +1,6 @@
 FROM golangci/golangci-lint:v2.12.2@sha256:5cceeef04e53efe1470638d4b4b4f5ceefd574955ab3941b2d9a68a8c9ad5240 AS golangci-lint
 
-FROM registry.suse.com/bci/golang:1.26@sha256:cb121a8ecf69f958a880836a5a163a91db3afb5c8c42976b8aa69bbefc5b5108
+FROM registry.suse.com/bci/golang:1.26@sha256:ade27e6ef47300517c9f5d21fe284a3bd8a2579c8c8e059cc5f134b7775d4831
 
 ARG DAPPER_HOST_ARCH
 ARG SRC_BRANCH=master
