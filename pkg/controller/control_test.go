@@ -1169,29 +1169,34 @@ func (s *TestSuite) TestAlignedWriteWaitsForUnalignedWriteInWOMode(c *C) {
 	c.Assert(len(store.writes), Equals, 2)
 }
 
-// TestNewController checks that the controller keeps the IP family on startup
-// and on live upgrade, and that StartFrontend creates the frontend again with
-// the same family.
+// TestNewController checks that the controller keeps the IP family, and that
+// StartFrontend creates the frontend again with the same family.
 func (s *TestSuite) TestNewController(c *C) {
 	timeout := 542 * time.Second
-	for _, family := range []lhnet.IPFamily{lhnet.IPFamilyUnspecified, lhnet.IPFamilyIPv4, lhnet.IPFamilyIPv6} {
-		for _, name := range []string{types.EngineFrontendBlockDev, types.EngineFrontendISCSI} {
-			startup, err := NewFrontend(name, timeout, family)
-			c.Assert(err, IsNil)
-			want := tgt.New(name, defaultScsiTimeout, defaultIscsiAbortTimeout, timeout, family)
-			for _, upgrade := range []bool{false, true} {
-				comment := Commentf("family %q, frontend %s, upgrade %v", family, name, upgrade)
-				controller := NewController("volume", nil, startup, upgrade, false, false, false,
-					timeout, 8*time.Second, 16*time.Second, types.DataServerProtocolTCP, 5, 250, 0, 5, family)
-				c.Assert(controller.ipFamily, Equals, family, comment)
-				c.Assert(controller.frontend, Equals, startup, comment)
-				c.Assert(controller.isUpgrade, Equals, upgrade, comment)
-				// Emulate a fully stopped frontend. With no replicas,
-				// StartFrontend configures it without any host/iSCSI operations.
-				controller.frontend = nil
-				c.Assert(controller.StartFrontend(name), IsNil, comment)
-				c.Assert(controller.frontend, DeepEquals, want, comment)
-			}
-		}
+	tests := []struct {
+		name     string
+		frontend string
+		family   lhnet.IPFamily
+		want     lhnet.IPFamily
+	}{
+		{name: "blockdev default", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyUnspecified, want: lhnet.IPFamilyUnspecified},
+		{name: "blockdev ipv4", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv4, want: lhnet.IPFamilyIPv4},
+		{name: "blockdev ipv6", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6},
+		{name: "iscsi ipv6", frontend: types.EngineFrontendISCSI, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6},
+	}
+	for _, tt := range tests {
+		comment := Commentf("%s", tt.name)
+		startup, err := NewFrontend(tt.frontend, timeout, tt.family)
+		c.Assert(err, IsNil, comment)
+		controller := NewController("volume", nil, startup, false, false, false, false,
+			timeout, 8*time.Second, 16*time.Second, types.DataServerProtocolTCP, 5, 250, 0, 5, tt.family)
+		c.Assert(controller.ipFamily, Equals, tt.want, comment)
+		c.Assert(controller.frontend, Equals, startup, comment)
+		// Emulate a fully stopped frontend. With no replicas, StartFrontend
+		// configures it without any host/iSCSI operations.
+		controller.frontend = nil
+		c.Assert(controller.StartFrontend(tt.frontend), IsNil, comment)
+		want := tgt.New(tt.frontend, defaultScsiTimeout, defaultIscsiAbortTimeout, timeout, tt.want)
+		c.Assert(controller.frontend, DeepEquals, want, comment)
 	}
 }

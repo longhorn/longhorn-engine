@@ -48,10 +48,6 @@ func ControllerCmd() *cli.Command {
 			&cli.StringFlag{
 				Name:  "ip-family",
 				Usage: "IP family for new iSCSI attachments: ipv4, ipv6, or empty for the default",
-				Validator: func(value string) error {
-					_, err := lhnet.ParseIPFamily(value)
-					return err
-				},
 			},
 			&cli.StringSliceFlag{
 				Name:  "enable-backend",
@@ -145,7 +141,7 @@ func startController(c *cli.Command) error {
 
 	ipFamily, err := lhnet.ParseIPFamily(c.String("ip-family"))
 	if err != nil {
-		return err
+		return errors.Wrap(err, "invalid --ip-family")
 	}
 
 	size := c.String("size")
@@ -219,8 +215,12 @@ func startController(c *cli.Command) error {
 		logrus.WithError(err).Warn("Failed to unfreeze filesystem")
 	}
 
-	logrus.Infof("Creating volume %v controller with iSCSI target request timeout %v and engine to replica(s) timeout %v",
-		volumeName, iscsiTargetRequestTimeout, engineReplicaTimeoutShort)
+	logFamily := string(ipFamily)
+	if ipFamily == lhnet.IPFamilyUnspecified {
+		logFamily = "default"
+	}
+	logrus.Infof("Creating volume %v controller with iSCSI target request timeout %v, engine to replica(s) timeout %v, and IP family %v",
+		volumeName, iscsiTargetRequestTimeout, engineReplicaTimeoutShort, logFamily)
 	control := controller.NewController(volumeName, dynamic.New(factories), frontend, isUpgrade, disableRevCounter,
 		salvageRequested, unmapMarkSnapChainRemoved, iscsiTargetRequestTimeout, engineReplicaTimeoutShort,
 		engineReplicaTimeoutLong, types.DataServerProtocol(dataServerProtocol), fileSyncHTTPClientTimeout,
