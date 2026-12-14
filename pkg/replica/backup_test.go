@@ -7,6 +7,8 @@ import (
 	"path"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	. "gopkg.in/check.v1"
 
 	"github.com/longhorn/sparse-tools/sparse"
@@ -287,8 +289,9 @@ func (s *TestSuite) testBackupWithBackups(c *C, backingFile *backingfile.Backing
 	c.Assert(err, IsNil)
 }
 
-// Tests for longhorn/longhorn#14724: a backup must fail when a file of its
-// snapshot chain changes while the backup runs.
+// Tests for longhorn/longhorn#14724: a backup must fail when a file that it
+// checks changes: every file of the snapshot chain until the end of
+// CompareSnapshot, and the files that the mapped blocks read after it.
 
 const (
 	chainCheckVolume    = "test"
@@ -306,12 +309,12 @@ func (chainCheckNoopOps) UpdateFileHandlingProgress(progress int, done bool, err
 // newChainCheckReplica creates a writable replica of 16 sectors in a new
 // directory and makes it the working directory, because OpenSnapshot opens
 // the replica in the working directory.
-func newChainCheckReplica(c *C) (string, *Replica) {
+func newChainCheckReplica(c *C) *Replica {
 	dir := c.MkDir()
 	c.Assert(os.Chdir(dir), IsNil)
-	r, err := New(context.Background(), 16*b, bs, dir, nil, false, false, 250, 0, false, false, types.ReplicaStateInitial, 16*b, "")
+	r, err := New(context.Background(), 16*b, bs, dir, nil, true, false, 250, 0, false, false, types.ReplicaStateInitial, 16*b, "")
 	c.Assert(err, IsNil)
-	return dir, r
+	return r
 }
 
 func chainCheckWrite(c *C, r *Replica, val byte, firstSector, sectors int) {
@@ -341,10 +344,31 @@ func chainCheckSectors(vals ...byte) []byte {
 	return out
 }
 
-// TestBackupChainCheckNoChange: without a change of the chain, every backup
+// chainCheckPurge deletes and purges snapshot name of r the way the sync agent
+// does: it marks the snapshot as removed and runs the actions of
+// PrepareRemoveDisk with the real writers.
+func chainCheckPurge(c *C, r *Replica, name string) {
+	c.Assert(r.MarkDiskAsRemoved(name), IsNil)
+	actions, err := r.PrepareRemoveDisk(name)
+	c.Assert(err, IsNil)
+	for _, a := range actions {
+		switch a.Action {
+		case OpCoalesce:
+			c.Assert(sparse.FoldFile(r.diskPath(a.Target), r.diskPath(a.Source), chainCheckNoopOps{}), IsNil)
+		case OpPrune:
+			c.Assert(sparse.PruneFile(r.diskPath(a.Source), r.diskPath(a.Target), chainCheckNoopOps{}), IsNil)
+		case OpReplace:
+			c.Assert(r.ReplaceDisk(a.Target, a.Source), IsNil)
+		default:
+			c.Fatalf("unexpected action %v for snapshot %v", a.Action, name)
+		}
+	}
+}
+
+// TestReadSnapshotChainUnchanged: without a change of the chain, every backup
 // method passes and the data is the data of the snapshot.
-func (s *TestSuite) TestBackupChainCheckNoChange(c *C) {
-	_, r := newChainCheckReplica(c)
+func (s *TestSuite) TestReadSnapshotChainUnchanged(c *C) {
+	r := newChainCheckReplica(c)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
 	chainCheckWrite(c, r, 1, 0, 8)
@@ -368,245 +392,355 @@ func (s *TestSuite) TestBackupChainCheckNoChange(c *C) {
 	c.Assert(rb.CloseSnapshot("001", chainCheckVolume), IsNil)
 }
 
-// TestBackupChainCheckSnapshotMarkedRemoved: a snapshot that is marked as
-// removed cannot be backed up, because a purge or a trim can have changed its
-// data before the backup recorded the baseline.
-func (s *TestSuite) TestBackupChainCheckSnapshotMarkedRemoved(c *C) {
-	_, r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
+// TestOpenSnapshotRemovedMark: OpenSnapshot refuses a snapshot that is marked
+// as removed, because a purge or a trim can have changed its data before the
+// baseline. A removed older snapshot does not stop the backup.
+func (s *TestSuite) TestOpenSnapshotRemovedMark(c *C) {
+	testCases := []struct {
+		name    string
+		snap    string
+		change  func(r *Replica)
+		wantErr string
+	}{
+		{
+			name:    "snapshot marked as removed",
+			snap:    "001",
+			change:  func(r *Replica) { c.Assert(r.MarkDiskAsRemoved("001"), IsNil) },
+			wantErr: `.*volume-snap-001\.img.*marked as removed.*`,
+		},
+		{
+			name: "trim marks and punches the parent of the volume head",
+			snap: "001",
+			change: func(r *Replica) {
+				r.SetUnmapMarkDiskChainRemoved(true)
+				_, err := r.UnmapAt(uint32(2*b), int64(4*b))
+				c.Assert(err, IsNil)
+			},
+			wantErr: `.*volume-snap-001\.img.*marked as removed.*`,
+		},
+		{
+			name:   "older snapshot marked as removed",
+			snap:   "001",
+			change: func(r *Replica) { c.Assert(r.MarkDiskAsRemoved("000"), IsNil) },
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("case: %v", tc.name)
+		r := newChainCheckReplica(c)
+		chainCheckWrite(c, r, 1, 0, 8)
+		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+		chainCheckWrite(c, r, 2, 2, 4)
+		c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+		tc.change(r)
 
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-
-	rb := NewBackup("", chainCheckVolume, "000", nil)
-	err := rb.OpenSnapshot("000", chainCheckVolume)
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*marked as removed.*`)
-	c.Assert(rb.IsOpened, Equals, false)
+		rb := NewBackup("", chainCheckVolume, tc.snap, nil)
+		err := rb.OpenSnapshot(tc.snap, chainCheckVolume)
+		if tc.wantErr == "" {
+			c.Assert(err, IsNil)
+			c.Assert(rb.CloseSnapshot(tc.snap, chainCheckVolume), IsNil)
+		} else {
+			c.Assert(err, ErrorMatches, tc.wantErr)
+			c.Assert(rb.IsOpened, Equals, false)
+		}
+		c.Assert(r.Close(), IsNil)
+	}
 }
 
-// TestBackupChainCheckUnmapBeforeOpen: with unmapMarkDiskChainRemoved, a trim
-// marks the parent X of the volume head as removed and punches holes in X.
-// When this happens before the backup opens X, the baseline already has the
-// changed mtime, so the backup must fail at OpenSnapshot.
-func (s *TestSuite) TestBackupChainCheckUnmapBeforeOpen(c *C) {
-	_, r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
+// TestReadSnapshotChainChanged: a purge or a trim that changes a file that the
+// backup reads fails the next ReadSnapshot. Chain: 000 has sectors 0-7, 001
+// has sectors 2-5, and the volume head has sectors 4-5. Each block has 4
+// sectors.
+func (s *TestSuite) TestReadSnapshotChainChanged(c *C) {
+	testCases := []struct {
+		name    string
+		snap    string
+		change  func(r *Replica)
+		wantErr string
+	}{
+		{
+			name:    "purge of the snapshot folds its child into it",
+			snap:    "000",
+			change:  func(r *Replica) { chainCheckPurge(c, r, "000") },
+			wantErr: `.*volume-snap-000\.img.*mtime.*deletion, purge, or trim.*`,
+		},
+		{
+			name:    "purge of the snapshot prunes it",
+			snap:    "001",
+			change:  func(r *Replica) { chainCheckPurge(c, r, "001") },
+			wantErr: `.*volume-snap-001\.img.*mtime.*deletion, purge, or trim.*`,
+		},
+		{
+			name: "trim punches the removed snapshot",
+			snap: "001",
+			change: func(r *Replica) {
+				c.Assert(r.MarkDiskAsRemoved("001"), IsNil)
+				_, err := r.UnmapAt(uint32(2*b), int64(2*b))
+				c.Assert(err, IsNil)
+			},
+			wantErr: `.*volume-snap-001\.img.*mtime.*deletion, purge, or trim.*`,
+		},
+		{
+			name:    "purge of the parent folds the snapshot into a file that the backup reads",
+			snap:    "001",
+			change:  func(r *Replica) { chainCheckPurge(c, r, "000") },
+			wantErr: `.*volume-snap-000\.img.*mtime.*deletion, purge, or trim.*`,
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("case: %v", tc.name)
+		r := newChainCheckReplica(c)
+		chainCheckWrite(c, r, 1, 0, 8)
+		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+		chainCheckWrite(c, r, 2, 2, 4)
+		c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+		chainCheckWrite(c, r, 3, 4, 2)
 
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	r.SetUnmapMarkDiskChainRemoved(true)
-	_, err := r.UnmapAt(uint32(2*b), int64(4*b))
-	c.Assert(err, IsNil)
+		rb := chainCheckOpen(c, tc.snap)
+		mappings, err := rb.CompareSnapshot(tc.snap, "", chainCheckVolume, chainCheckBlockSize)
+		c.Assert(err, IsNil)
+		c.Assert(mappings.Mappings, HasLen, 2)
+		_, err = chainCheckRead(rb, tc.snap, mappings.Mappings[0])
+		c.Assert(err, IsNil)
 
-	rb := NewBackup("", chainCheckVolume, "000", nil)
-	err = rb.OpenSnapshot("000", chainCheckVolume)
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*marked as removed.*`)
-	c.Assert(rb.IsOpened, Equals, false)
+		time.Sleep(chainCheckSettle)
+		tc.change(r)
+
+		_, err = chainCheckRead(rb, tc.snap, mappings.Mappings[1])
+		c.Assert(err, ErrorMatches, tc.wantErr)
+		c.Assert(rb.CloseSnapshot(tc.snap, chainCheckVolume), IsNil)
+		c.Assert(r.Close(), IsNil)
+	}
 }
 
-// TestBackupChainCheckAncestorMarkedRemoved: a snapshot below X that is marked
-// as removed does not stop the backup of X.
-func (s *TestSuite) TestBackupChainCheckAncestorMarkedRemoved(c *C) {
-	_, r := newChainCheckReplica(c)
+// TestCompareSnapshotChainChanged: CompareSnapshot builds the location map
+// from the files as they are, so it fails when any file of the chain changed
+// after OpenSnapshot, also for an empty delta, which calls ReadSnapshot zero
+// times. Chain: 000 has sectors 0-7,
+// 001 has sectors 0-3 or no data, and the volume head has sectors 0-7.
+func (s *TestSuite) TestCompareSnapshotChainChanged(c *C) {
+	testCases := []struct {
+		name       string
+		sectors001 int
+		compare    string
+		purge      string
+		wantErr    string
+	}{
+		{
+			name:       "full backup, the snapshot is pruned",
+			sectors001: 4,
+			purge:      "001",
+			wantErr:    `.*volume-snap-001\.img.*mtime.*deletion, purge, or trim.*`,
+		},
+		{
+			name:    "empty delta, the parent is purged",
+			compare: "000",
+			purge:   "000",
+			wantErr: `.*volume-snap-001\.img.*ctime.*deletion, purge, or trim.*`,
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("case: %v", tc.name)
+		r := newChainCheckReplica(c)
+		chainCheckWrite(c, r, 1, 0, 8)
+		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+		if tc.sectors001 > 0 {
+			chainCheckWrite(c, r, 2, 0, tc.sectors001)
+		}
+		c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+		chainCheckWrite(c, r, 3, 0, 8)
+
+		rb := chainCheckOpen(c, "001")
+		time.Sleep(chainCheckSettle)
+		chainCheckPurge(c, r, tc.purge)
+
+		_, err := rb.CompareSnapshot("001", tc.compare, chainCheckVolume, chainCheckBlockSize)
+		c.Assert(err, ErrorMatches, tc.wantErr)
+		c.Assert(rb.CloseSnapshot("001", chainCheckVolume), IsNil)
+		c.Assert(r.Close(), IsNil)
+	}
+}
+
+// TestReadSnapshotUnreadFilePurged: a purge that changes only files that the
+// mapped blocks do not read does not fail the backup. Chain: 000, 001, and
+// 002 each have sectors 0-3, so the backup of 002 reads only 002. The purge
+// of 000 folds 001 into 000 and removes the old name of 001.
+func (s *TestSuite) TestReadSnapshotUnreadFilePurged(c *C) {
+	r := newChainCheckReplica(c)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
-	chainCheckWrite(c, r, 1, 0, 8)
+	chainCheckWrite(c, r, 1, 0, 4)
 	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	chainCheckWrite(c, r, 2, 2, 4)
+	chainCheckWrite(c, r, 2, 0, 4)
 	c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
+	chainCheckWrite(c, r, 3, 0, 4)
+	c.Assert(r.Snapshot("002", true, getNow(), nil), IsNil)
 
-	rb := chainCheckOpen(c, "001")
-	mappings, err := rb.CompareSnapshot("001", "", chainCheckVolume, chainCheckBlockSize)
+	rb := chainCheckOpen(c, "002")
+	defer func() { c.Assert(rb.CloseSnapshot("002", chainCheckVolume), IsNil) }()
+	mappings, err := rb.CompareSnapshot("002", "", chainCheckVolume, chainCheckBlockSize)
 	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 2)
-	data, err := chainCheckRead(rb, "001", mappings.Mappings[0])
-	c.Assert(err, IsNil)
-	c.Assert(data, DeepEquals, chainCheckSectors(1, 1, 2, 2))
-	c.Assert(rb.CloseSnapshot("001", chainCheckVolume), IsNil)
-}
-
-// TestBackupChainCheckCoalesceIntoSnapshot: the purge of the backed-up
-// snapshot X folds the child of X into X. The next read fails.
-func (s *TestSuite) TestBackupChainCheckCoalesceIntoSnapshot(c *C) {
-	dir, r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
-
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	chainCheckWrite(c, r, 2, 2, 4)
-	c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
-
-	rb := chainCheckOpen(c, "000")
-	defer func() { c.Assert(rb.CloseSnapshot("000", chainCheckVolume), IsNil) }()
-	mappings, err := rb.CompareSnapshot("000", "", chainCheckVolume, chainCheckBlockSize)
-	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 2)
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[0])
-	c.Assert(err, IsNil)
+	c.Assert(mappings.Mappings, HasLen, 1)
 
 	time.Sleep(chainCheckSettle)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-	actions, err := r.PrepareRemoveDisk("000")
-	c.Assert(err, IsNil)
-	c.Assert(actions, HasLen, 2)
-	c.Assert(actions[0].Action, Equals, OpCoalesce)
-	c.Assert(sparse.FoldFile(path.Join(dir, actions[0].Target), path.Join(dir, actions[0].Source), chainCheckNoopOps{}), IsNil)
+	chainCheckPurge(c, r, "000")
 
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[1])
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*mtime.*deletion, purge, or trim.*`)
+	data, err := chainCheckRead(rb, "002", mappings.Mappings[0])
+	c.Assert(err, IsNil)
+	c.Assert(data, DeepEquals, chainCheckSectors(3, 3, 3, 3))
 }
 
-// TestBackupChainCheckPruneSnapshot: the purge of the backed-up snapshot X,
-// the parent of the volume head, punches holes in X. The next read fails.
-func (s *TestSuite) TestBackupChainCheckPruneSnapshot(c *C) {
-	dir, r := newChainCheckReplica(c)
+// TestReadSnapshotParentAndSnapshotPurged: the purge of the parent of the
+// backed-up snapshot X, and then of X, fails the backup when X is a file that
+// the backup reads: the purge of the parent removes the old name of X, which
+// changes its ctime. Chain: 000 is empty, X (001) has sectors 0-3, and its
+// child 002 has sectors 0-1.
+func (s *TestSuite) TestReadSnapshotParentAndSnapshotPurged(c *C) {
+	r := newChainCheckReplica(c)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
-	chainCheckWrite(c, r, 1, 0, 8)
 	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	chainCheckWrite(c, r, 2, 4, 2)
-
-	rb := chainCheckOpen(c, "000")
-	defer func() { c.Assert(rb.CloseSnapshot("000", chainCheckVolume), IsNil) }()
-	mappings, err := rb.CompareSnapshot("000", "", chainCheckVolume, chainCheckBlockSize)
-	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 2)
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[0])
-	c.Assert(err, IsNil)
-
-	time.Sleep(chainCheckSettle)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-	actions, err := r.PrepareRemoveDisk("000")
-	c.Assert(err, IsNil)
-	c.Assert(actions, HasLen, 1)
-	c.Assert(actions[0].Action, Equals, OpPrune)
-	c.Assert(sparse.PruneFile(path.Join(dir, actions[0].Source), path.Join(dir, actions[0].Target), chainCheckNoopOps{}), IsNil)
-
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[1])
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*mtime.*deletion, purge, or trim.*`)
-}
-
-// TestBackupChainCheckUnmapSnapshot: a trim punches holes in the volume head
-// and in its removed parent X. The next read fails.
-func (s *TestSuite) TestBackupChainCheckUnmapSnapshot(c *C) {
-	_, r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
-
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-
-	rb := chainCheckOpen(c, "000")
-	defer func() { c.Assert(rb.CloseSnapshot("000", chainCheckVolume), IsNil) }()
-	mappings, err := rb.CompareSnapshot("000", "", chainCheckVolume, chainCheckBlockSize)
-	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 2)
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[0])
-	c.Assert(err, IsNil)
-
-	time.Sleep(chainCheckSettle)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-	_, err = r.UnmapAt(uint32(2*b), int64(4*b))
-	c.Assert(err, IsNil)
-
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[1])
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*mtime.*deletion, purge, or trim.*`)
-}
-
-// TestBackupChainCheckSnapshotRemoved: the full purge of the backed-up
-// snapshot X (coalesce, then replace) removes the file of X. The next read
-// fails.
-func (s *TestSuite) TestBackupChainCheckSnapshotRemoved(c *C) {
-	dir, r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
-
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	chainCheckWrite(c, r, 2, 2, 4)
+	chainCheckWrite(c, r, 2, 0, 4)
 	c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
-
-	rb := chainCheckOpen(c, "000")
-	defer func() { c.Assert(rb.CloseSnapshot("000", chainCheckVolume), IsNil) }()
-	mappings, err := rb.CompareSnapshot("000", "", chainCheckVolume, chainCheckBlockSize)
-	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 2)
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[0])
-	c.Assert(err, IsNil)
-
-	time.Sleep(chainCheckSettle)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-	actions, err := r.PrepareRemoveDisk("000")
-	c.Assert(err, IsNil)
-	c.Assert(actions, HasLen, 2)
-	c.Assert(sparse.FoldFile(path.Join(dir, actions[0].Target), path.Join(dir, actions[0].Source), chainCheckNoopOps{}), IsNil)
-	c.Assert(actions[1].Action, Equals, OpReplace)
-	c.Assert(r.ReplaceDisk(actions[1].Target, actions[1].Source), IsNil)
-	_, err = os.Stat(path.Join(dir, "volume-snap-000.img"))
-	c.Assert(os.IsNotExist(err), Equals, true)
-
-	_, err = chainCheckRead(rb, "000", mappings.Mappings[1])
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*does not exist.*deletion, purge, or trim.*`)
-}
-
-// TestBackupChainCheckSnapshotReplaced: the purge of the parent P of the
-// backed-up snapshot X folds X into P and moves P to the path of X, so the
-// path of X has another inode. The next read fails.
-func (s *TestSuite) TestBackupChainCheckSnapshotReplaced(c *C) {
-	dir, r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
-
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	chainCheckWrite(c, r, 2, 2, 4)
-	c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+	chainCheckWrite(c, r, 3, 0, 2)
+	c.Assert(r.Snapshot("002", true, getNow(), nil), IsNil)
 
 	rb := chainCheckOpen(c, "001")
 	defer func() { c.Assert(rb.CloseSnapshot("001", chainCheckVolume), IsNil) }()
 	mappings, err := rb.CompareSnapshot("001", "", chainCheckVolume, chainCheckBlockSize)
 	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 2)
+	c.Assert(mappings.Mappings, HasLen, 1)
+
+	time.Sleep(chainCheckSettle)
+	chainCheckPurge(c, r, "000")
+	chainCheckPurge(c, r, "001")
+
 	_, err = chainCheckRead(rb, "001", mappings.Mappings[0])
-	c.Assert(err, IsNil)
-
-	time.Sleep(chainCheckSettle)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-	actions, err := r.PrepareRemoveDisk("000")
-	c.Assert(err, IsNil)
-	c.Assert(actions, HasLen, 2)
-	c.Assert(actions[0].Target, Equals, "volume-snap-001.img")
-	c.Assert(sparse.FoldFile(path.Join(dir, actions[0].Target), path.Join(dir, actions[0].Source), chainCheckNoopOps{}), IsNil)
-	c.Assert(r.ReplaceDisk(actions[1].Target, actions[1].Source), IsNil)
-
-	_, err = chainCheckRead(rb, "001", mappings.Mappings[1])
-	c.Assert(err, ErrorMatches, `.*volume-snap-001\.img.*inode.*deletion, purge, or trim.*`)
+	c.Assert(err, ErrorMatches, `.*volume-snap-001\.img.*ctime.*deletion, purge, or trim.*`)
 }
 
-// TestBackupChainCheckEmptyDelta: an incremental backup with an empty delta
-// calls ReadSnapshot zero times, so CompareSnapshot fails when the chain
-// changed before it returned.
-func (s *TestSuite) TestBackupChainCheckEmptyDelta(c *C) {
-	dir, r := newChainCheckReplica(c)
+// TestReadSnapshotEmptySectorAfterPurges: a sector without data in a mapped
+// block reads the file where it was resolved at CompareSnapshot, not a file
+// that a later purge wrote into. Chain: 000 has sector 0, 001 and X (002) are
+// empty, and the child 003 of X has sector 1. The purge of 001 puts the inode
+// of 001 at the name of X, the purge of X folds sector 1 of 003 into that
+// inode, and a new snapshot gets the name of X again.
+func (s *TestSuite) TestReadSnapshotEmptySectorAfterPurges(c *C) {
+	r := newChainCheckReplica(c)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
-	chainCheckWrite(c, r, 1, 0, 8)
+	chainCheckWrite(c, r, 1, 0, 1)
 	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
 	c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+	c.Assert(r.Snapshot("002", true, getNow(), nil), IsNil)
+	chainCheckWrite(c, r, 4, 1, 1)
+	c.Assert(r.Snapshot("003", true, getNow(), nil), IsNil)
+
+	rb := chainCheckOpen(c, "002")
+	defer func() { c.Assert(rb.CloseSnapshot("002", chainCheckVolume), IsNil) }()
+	mappings, err := rb.CompareSnapshot("002", "", chainCheckVolume, chainCheckBlockSize)
+	c.Assert(err, IsNil)
+	c.Assert(mappings.Mappings, HasLen, 1)
+
+	time.Sleep(chainCheckSettle)
+	chainCheckPurge(c, r, "001")
+	chainCheckPurge(c, r, "002")
+	c.Assert(r.Snapshot("002", true, getNow(), nil), IsNil)
+
+	data, err := chainCheckRead(rb, "002", mappings.Mappings[0])
+	c.Assert(err, IsNil)
+	c.Assert(data, DeepEquals, chainCheckSectors(1, 0, 0, 0))
+}
+
+// TestReadSnapshotPartialSectorBlock: a block size that is not a multiple of
+// the sector size ends inside a sector, and the read of that block reads the
+// whole last sector. A change of the file of that sector fails the read.
+// Chain: 000 has bytes 0-4095 (volume sector 0), and X (001) and the volume
+// head have bytes 4096-4607 (in volume sector 1). The block is 4352 bytes
+// long, so it ends inside volume sector 1.
+func (s *TestSuite) TestReadSnapshotPartialSectorBlock(c *C) {
+	r := newChainCheckReplica(c)
+	defer func() { c.Assert(r.Close(), IsNil) }()
+
+	chainCheckWrite(c, r, 1, 0, 1)
+	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+	_, err := r.WriteAt(bytes.Repeat([]byte{2}, bs), int64(b))
+	c.Assert(err, IsNil)
+	c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+	_, err = r.WriteAt(bytes.Repeat([]byte{3}, bs), int64(b))
+	c.Assert(err, IsNil)
 
 	rb := chainCheckOpen(c, "001")
 	defer func() { c.Assert(rb.CloseSnapshot("001", chainCheckVolume), IsNil) }()
-	mappings, err := rb.CompareSnapshot("001", "000", chainCheckVolume, chainCheckBlockSize)
+	mappings, err := rb.CompareSnapshot("001", "", chainCheckVolume, int64(b+bs/2))
 	c.Assert(err, IsNil)
-	c.Assert(mappings.Mappings, HasLen, 0)
+	c.Assert(mappings.Mappings, HasLen, 1)
 
 	time.Sleep(chainCheckSettle)
-	c.Assert(r.MarkDiskAsRemoved("000"), IsNil)
-	actions, err := r.PrepareRemoveDisk("000")
-	c.Assert(err, IsNil)
-	c.Assert(actions, HasLen, 2)
-	c.Assert(sparse.FoldFile(path.Join(dir, actions[0].Target), path.Join(dir, actions[0].Source), chainCheckNoopOps{}), IsNil)
-	c.Assert(r.ReplaceDisk(actions[1].Target, actions[1].Source), IsNil)
+	chainCheckPurge(c, r, "001")
 
-	_, err = rb.CompareSnapshot("001", "000", chainCheckVolume, chainCheckBlockSize)
-	c.Assert(err, ErrorMatches, `.*volume-snap-001\.img.*deletion, purge, or trim.*`)
+	_, err = chainCheckRead(rb, "001", mappings.Mappings[0])
+	c.Assert(err, ErrorMatches, `.*volume-snap-001\.img.*mtime.*deletion, purge, or trim.*`)
+}
+
+// TestCheckSnapshotFileIdentity: when the opened file of the backed-up
+// snapshot is not the file that its name named before the open, or not the
+// file that its name names after the open, the check fails. A purge and a new
+// snapshot with the same name cause this. OpenSnapshot cannot be stopped
+// inside, so this test calls its check on such a state. Chain: 000 has
+// sectors 0-7, and its child 001 has sectors 0-3.
+func (s *TestSuite) TestCheckSnapshotFileIdentity(c *C) {
+	testCases := []struct {
+		name       string
+		beforeOpen bool
+		afterOpen  bool
+		wantErr    string
+	}{
+		{
+			name: "no change",
+		},
+		{
+			name:       "snapshot purged and created again during the open",
+			beforeOpen: true,
+			wantErr:    `.*volume-snap-000\.img.*changed while the backup opened it.*`,
+		},
+		{
+			name:      "snapshot purged and created again after the open",
+			afterOpen: true,
+			wantErr:   `.*volume-snap-000\.img.*path names another file.*`,
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("case: %v", tc.name)
+		r := newChainCheckReplica(c)
+		chainCheckWrite(c, r, 1, 0, 8)
+		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+		chainCheckWrite(c, r, 2, 0, 4)
+		c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
+		recreate := func() {
+			chainCheckPurge(c, r, "000")
+			c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+		}
+
+		var before unix.Stat_t
+		c.Assert(unix.Stat(r.diskPath("volume-snap-000.img"), &before), IsNil)
+		if tc.beforeOpen {
+			recreate()
+		}
+		ro, err := NewReadOnly(context.Background(), r.dir, "volume-snap-000.img", nil)
+		c.Assert(err, IsNil)
+		chain, err := recordSnapshotChain(ro)
+		c.Assert(err, IsNil)
+		if tc.afterOpen {
+			recreate()
+		}
+
+		err = checkSnapshotFileIdentity(chain[0], before)
+		if tc.wantErr == "" {
+			c.Assert(err, IsNil)
+		} else {
+			c.Assert(err, ErrorMatches, tc.wantErr)
+		}
+		c.Assert(ro.Close(), IsNil)
+		c.Assert(r.Close(), IsNil)
+	}
 }
