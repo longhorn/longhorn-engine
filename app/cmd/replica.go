@@ -208,7 +208,7 @@ func startReplica(c *cli.Command) (err error) {
 			defer cancel()
 
 			cmd := exec.Command(exe, "--volume-name", volumeName, "sync-agent", "--listen", syncAddress,
-				"--replica", controlAddress,
+				"--replica", replicaDialAddress(controlAddress),
 				"--listen-port-range",
 				fmt.Sprintf("%v-%v", syncPort+1, syncPort+c.Int("sync-agent-port-count")),
 				"--replica-instance-name", replicaInstanceName)
@@ -229,4 +229,20 @@ func startReplica(c *cli.Command) (err error) {
 	addShutdown(func() (err error) { return nil })
 
 	return <-resp
+}
+
+// replicaDialAddress returns the address the sync agent uses to dial the
+// replica in the same network namespace. A wildcard or empty listen host is
+// replaced with localhost: connect() to an unspecified address can be
+// redirected by a socket-level load balancer (e.g. a Cilium NodePort on the
+// same port) before the kernel maps it to loopback.
+func replicaDialAddress(controlAddress string) string {
+	host, port, err := net.SplitHostPort(controlAddress)
+	if err != nil {
+		return controlAddress
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		return net.JoinHostPort("localhost", port)
+	}
+	return controlAddress
 }
