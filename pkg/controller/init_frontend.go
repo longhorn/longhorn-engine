@@ -28,9 +28,8 @@ const (
 	additionalBufferTimeout = 30 * time.Second
 )
 
-// NewFrontend creates the frontend. The family sets the IP family of the
-// portal that a new tgt-blockdev iSCSI login uses. Other frontends ignore the
-// family.
+// NewFrontend creates the frontend of frontendType. For tgt-blockdev, the family
+// sets the IP family of the portal that a new iSCSI login uses; other frontends ignore it.
 func NewFrontend(frontendType string, iscsiTargetRequestTimeout time.Duration, family lhnet.IPFamily) (types.Frontend, error) {
 	switch frontendType {
 	case "rest":
