@@ -7,8 +7,6 @@ import (
 	"path"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	. "gopkg.in/check.v1"
 
 	"github.com/longhorn/sparse-tools/sparse"
@@ -682,31 +680,49 @@ func (s *TestSuite) TestReadSnapshotPartialSectorBlock(c *C) {
 	c.Assert(err, ErrorMatches, `.*volume-snap-001\.img.*mtime.*deletion, purge, or trim.*`)
 }
 
-// TestCheckSnapshotFileIdentity: when the opened file of the backed-up
-// snapshot is not the file that its name named before the open, or not the
-// file that its name names after the open, the check fails. A purge and a new
-// snapshot with the same name cause this. OpenSnapshot cannot be stopped
-// inside, so this test calls its check on such a state. Chain: 000 has
-// sectors 0-7, and its child 001 has sectors 0-3.
+// TestCheckSnapshotFileIdentity: when an opened file of the chain is not the
+// file that its name named before the open, or the opened file of the
+// backed-up snapshot is not the file that its name names after the open, the
+// check fails. A purge and a new snapshot with the same name cause this.
+// OpenSnapshot cannot be stopped inside, so this test calls its check on such
+// a state. Chain: 000 has sectors 0-7, its child 001 has sectors 0-3, and the
+// child 002 of 001 has no data.
 func (s *TestSuite) TestCheckSnapshotFileIdentity(c *C) {
 	testCases := []struct {
 		name       string
+		snap       string
 		beforeOpen bool
 		afterOpen  bool
+		notInList  string
 		wantErr    string
 	}{
 		{
 			name: "no change",
+			snap: "000",
 		},
 		{
 			name:       "snapshot purged and created again during the open",
+			snap:       "000",
 			beforeOpen: true,
 			wantErr:    `.*volume-snap-000\.img.*changed while the backup opened it.*`,
 		},
 		{
 			name:      "snapshot purged and created again after the open",
+			snap:      "000",
 			afterOpen: true,
 			wantErr:   `.*volume-snap-000\.img.*path names another file.*`,
+		},
+		{
+			name:       "older snapshot purged and created again during the open",
+			snap:       "002",
+			beforeOpen: true,
+			wantErr:    `.*volume-snap-001\.img.*changed while the backup opened it.*`,
+		},
+		{
+			name:      "older snapshot not in the list before the open",
+			snap:      "002",
+			notInList: "volume-snap-000.img",
+			wantErr:   `.*volume-snap-000\.img.*did not exist before the backup opened it.*`,
 		},
 	}
 	for _, tc := range testCases {
@@ -716,25 +732,27 @@ func (s *TestSuite) TestCheckSnapshotFileIdentity(c *C) {
 		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
 		chainCheckWrite(c, r, 2, 0, 4)
 		c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
-		recreate := func() {
+		c.Assert(r.Snapshot("002", true, getNow(), nil), IsNil)
+		recreate000 := func() {
 			chainCheckPurge(c, r, "000")
 			c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
 		}
 
-		var before unix.Stat_t
-		c.Assert(unix.Stat(r.diskPath("volume-snap-000.img"), &before), IsNil)
+		before, err := recordSnapshotFileIDs(r.dir)
+		c.Assert(err, IsNil)
+		delete(before, tc.notInList)
 		if tc.beforeOpen {
-			recreate()
+			recreate000()
 		}
-		ro, err := NewReadOnly(context.Background(), r.dir, "volume-snap-000.img", nil)
+		ro, err := NewReadOnly(context.Background(), r.dir, "volume-snap-"+tc.snap+".img", nil)
 		c.Assert(err, IsNil)
 		chain, err := recordSnapshotChain(ro)
 		c.Assert(err, IsNil)
 		if tc.afterOpen {
-			recreate()
+			recreate000()
 		}
 
-		err = checkSnapshotFileIdentity(chain[0], before)
+		err = checkSnapshotFileIdentity(chain, before)
 		if tc.wantErr == "" {
 			c.Assert(err, IsNil)
 		} else {
@@ -743,4 +761,39 @@ func (s *TestSuite) TestCheckSnapshotFileIdentity(c *C) {
 		c.Assert(ro.Close(), IsNil)
 		c.Assert(r.Close(), IsNil)
 	}
+}
+
+// TestOpenSnapshotMissingFile: OpenSnapshot refuses a snapshot whose file
+// does not exist, and does not create the file.
+func (s *TestSuite) TestOpenSnapshotMissingFile(c *C) {
+	r := newChainCheckReplica(c)
+	defer func() { c.Assert(r.Close(), IsNil) }()
+
+	chainCheckWrite(c, r, 1, 0, 8)
+	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+	file := r.diskPath("volume-snap-000.img")
+	c.Assert(os.Remove(file), IsNil)
+
+	rb := NewBackup("", chainCheckVolume, "000", nil)
+	err := rb.OpenSnapshot("000", chainCheckVolume)
+	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*does not exist.*`)
+	c.Assert(rb.IsOpened, Equals, false)
+	_, err = os.Stat(file)
+	c.Assert(os.IsNotExist(err), Equals, true)
+}
+
+// TestOpenSnapshotSnapshotFileRemovedDuringListing: a snapshot file that
+// exists in the directory listing but not at the following stat, as after a
+// purge between the two, does not fail OpenSnapshot when it is not in the
+// chain. A dangling symbolic link gives this state.
+func (s *TestSuite) TestOpenSnapshotSnapshotFileRemovedDuringListing(c *C) {
+	r := newChainCheckReplica(c)
+	defer func() { c.Assert(r.Close(), IsNil) }()
+
+	chainCheckWrite(c, r, 1, 0, 8)
+	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
+	c.Assert(os.Symlink(r.diskPath("missing"), r.diskPath("volume-snap-unrelated.img")), IsNil)
+
+	rb := chainCheckOpen(c, "000")
+	c.Assert(rb.CloseSnapshot("000", chainCheckVolume), IsNil)
 }
