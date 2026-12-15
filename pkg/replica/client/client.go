@@ -696,6 +696,28 @@ func (c *ReplicaClient) SnapshotPurge() error {
 	return nil
 }
 
+// SnapshotRemoveLocal removes one snapshot of the replica by coalescing it into its only child.
+// It returns after the snapshot is removed, which takes as long as writing the child into the parent.
+func (c *ReplicaClient) SnapshotRemoveLocal(name string, grpcTimeoutSeconds int64) error {
+	syncAgentServiceClient, err := c.getSyncServiceClient()
+	if err != nil {
+		return err
+	}
+
+	grpcTimeout := GRPCServiceLongTimeout
+	if grpcTimeoutSeconds > 0 {
+		grpcTimeout = time.Second * time.Duration(grpcTimeoutSeconds)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), grpcTimeout)
+	defer cancel()
+
+	if _, err := syncAgentServiceClient.SnapshotRemoveLocal(ctx, &enginerpc.SnapshotRemoveLocalRequest{Name: name}); err != nil {
+		return errors.Wrapf(err, "failed to remove snapshot %v locally", name)
+	}
+
+	return nil
+}
+
 func (c *ReplicaClient) SnapshotPurgeStatus() (*enginerpc.SnapshotPurgeStatusResponse, error) {
 	syncAgentServiceClient, err := c.getSyncServiceClient()
 	if err != nil {
