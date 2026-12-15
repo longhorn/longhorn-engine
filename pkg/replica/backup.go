@@ -39,93 +39,96 @@ type BackupStatus struct {
 	// chain. It is set in OpenSnapshot and does not change until
 	// CloseSnapshot.
 	snapshotChain []snapshotChainFile
-	// readFiles holds the files of snapshotChain that the blocks of the last
-	// CompareSnapshot read. ReadSnapshot checks these files, or every file of
-	// snapshotChain before the first CompareSnapshot.
+	// readFiles holds the files of snapshotChain that the mapped blocks of the
+	// last successful CompareSnapshot read, and the backed-up snapshot.
+	// ReadSnapshot checks these files. It is nil until the first successful
+	// CompareSnapshot.
 	readFiles atomic.Pointer[[]snapshotChainFile]
 }
 
 // snapshotChainFile is the baseline of one snapshot file of the backup chain
-// (longhorn/longhorn#14724): the descriptor that the backup reads, with its
-// mtime and ctime.
+// (longhorn/longhorn#14724): the descriptor that the backup reads and its
+// mtime.
 type snapshotChainFile struct {
 	index byte
 	path  string
 	file  types.DiffDisk
 	mtime unix.Timespec
-	ctime unix.Timespec
 }
 
-// recordSnapshotChain returns the baseline of each snapshot file of the chain
-// of r, from the head (the backed-up snapshot) down to the oldest snapshot.
-// The backing file is not included.
+// recordSnapshotChain records the mtime of each snapshot file of the chain of
+// r, from the backed-up snapshot to the oldest snapshot. The backing file is
+// not included.
 func recordSnapshotChain(r *Replica) ([]snapshotChainFile, error) {
 	first := 1
-	if r.info.BackingFile != nil {
-		first = 2
+	if r.isBackingFile(int(backingFileIndex)) {
+		first = int(backingFileIndex) + 1
 	}
 
-	chain := make([]snapshotChainFile, 0, max(len(r.activeDiskData)-first, 0))
+	chain := make([]snapshotChainFile, 0, len(r.activeDiskData)-first)
 	for i := len(r.activeDiskData) - 1; i >= first; i-- {
 		filePath := r.diskPath(r.activeDiskData[i].Name)
+		file := r.volume.files[i]
 		var st unix.Stat_t
-		if err := unix.Fstat(int(r.volume.files[i].Fd()), &st); err != nil {
+		if err := unix.Fstat(int(file.Fd()), &st); err != nil {
 			return nil, errors.Wrapf(err, "failed to get the status of snapshot file %v", filePath)
 		}
-		chain = append(chain, snapshotChainFile{index: byte(i), path: filePath, file: r.volume.files[i], mtime: st.Mtim, ctime: st.Ctim})
+		// Only the mtime is recorded. A fold writes data with pwrite. A prune
+		// and a trim punch holes. An extension uses truncate. These operations
+		// set the mtime. Two changes in the same clock tick can have the same
+		// mtime.
+		//
+		// The ctime is not used, because it also changes when a purge removes
+		// a name of a file and the data stays the same.
+		chain = append(chain, snapshotChainFile{index: byte(i), path: filePath, file: file, mtime: st.Mtim})
 	}
 	return chain, nil
 }
 
 // checkSnapshotChain returns an error when a file of chain has another mtime
-// or another ctime than in the baseline. It reports a changed mtime first,
-// because a data change shows there; the ctime also changes when a purge
-// removes a name of the file.
+// than in the baseline.
 func checkSnapshotChain(chain []snapshotChainFile) error {
-	stats := make([]unix.Stat_t, len(chain))
-	for i, f := range chain {
-		if err := unix.Fstat(int(f.file.Fd()), &stats[i]); err != nil {
+	for _, f := range chain {
+		var st unix.Stat_t
+		if err := unix.Fstat(int(f.file.Fd()), &st); err != nil {
 			return errors.Wrapf(err, "failed to check snapshot file %v of the backup chain", f.path)
 		}
-	}
-	for i, f := range chain {
-		if stats[i].Mtim != f.mtime {
-			return snapshotChainChangedError(f.path, "mtime", f.mtime, stats[i].Mtim)
-		}
-	}
-	for i, f := range chain {
-		if stats[i].Ctim != f.ctime {
-			return snapshotChainChangedError(f.path, "ctime", f.ctime, stats[i].Ctim)
+		if st.Mtim != f.mtime {
+			return fmt.Errorf("snapshot file %v of the backup chain changed during the backup (the mtime changed from %v to %v); "+
+				"a snapshot deletion, purge, or trim during the backup is the possible cause, run the backup again",
+				f.path, formatTimespec(f.mtime), formatTimespec(st.Mtim))
 		}
 	}
 	return nil
-}
-
-func snapshotChainChangedError(path, field string, from, to unix.Timespec) error {
-	return fmt.Errorf("snapshot file %v of the backup chain changed during the backup (the %v changed from %v to %v); "+
-		"a snapshot deletion, purge, or trim during the backup is the possible cause, run the backup again",
-		path, field, formatTimespec(from), formatTimespec(to))
 }
 
 func formatTimespec(ts unix.Timespec) string {
 	return time.Unix(ts.Unix()).UTC().Format(time.RFC3339Nano)
 }
 
-// pinReadFiles returns the files of chain that the mapped blocks read, and
-// sets each sector of a mapped block that has no data to index 1 in the
-// location map. Index 1 is the backing file or the oldest snapshot, where
-// diffDisk.lookup resolves such a sector now. In the location map,
-// nilFileIndex means that the location is not known yet, so lookup searches
-// every file again at read time. After Preload, it means that no file had
-// data, and a new search can read data that a purge wrote into a file that is
-// not in the result.
-func pinReadFiles(volume *diffDisk, mappings *btypes.Mappings, chain []snapshotChainFile) []snapshotChainFile {
-	read := map[byte]bool{}
+// pinReadFiles returns the files of chain that the mapped blocks read, and the
+// file of the backed-up snapshot at snapshotIndex. It sets the location of each
+// sector without data in a mapped block.
+func (r *Replica) pinReadFiles(mappings *btypes.Mappings, chain []snapshotChainFile, snapshotIndex byte) []snapshotChainFile {
+	// After Preload(false), location 0 means that no snapshot file has data.
+	// For location 0, diffDisk.lookup searches the files above index 1 again
+	// at read time. If it finds no data, it uses index 1. Thus it can read
+	// data that a purge wrote later into a file that is not checked. The pin
+	// keeps the current content: a hole of the backed-up snapshot, or the
+	// backing file data. The backup stores a whole block, so the block must
+	// hold the backing file data.
+	emptySectorIndex := snapshotIndex
+	if r.isBackingFile(int(backingFileIndex)) {
+		emptySectorIndex = backingFileIndex
+	}
+
+	volume := &r.volume
+	read := map[byte]bool{snapshotIndex: true}
 	for _, m := range mappings.Mappings {
 		last := min((m.Offset+m.Size+volume.sectorSize-1)/volume.sectorSize, int64(len(volume.location)))
 		for sector := m.Offset / volume.sectorSize; sector < last; sector++ {
 			if volume.location[sector] == nilFileIndex {
-				volume.location[sector] = backingFileIndex
+				volume.location[sector] = emptySectorIndex
 			}
 			read[volume.location[sector]] = true
 		}
@@ -142,28 +145,28 @@ func pinReadFiles(volume *diffDisk, mappings *btypes.Mappings, chain []snapshotC
 
 // checkSnapshotNotRemoved returns an error when the backed-up snapshot id of r
 // is marked as removed in its metadata file on the disk.
-//
-// The baseline of recordSnapshotChain describes the files after the backup
-// opened them, so it cannot show a change that occurred before that. A writer
-// changes the data of a snapshot file only after it marks the snapshot as
-// removed and saves the mark in the metadata file: a purge (coalesce or prune)
-// and a trim (UnmapAt, which can also set the mark itself) all do this. For
-// this reason, the mark is read again from the disk after the baseline, not
-// taken from the metadata that NewReadOnly read before the baseline. When the
-// snapshot is not marked as removed now, its data did not change before the
-// baseline, and checkSnapshotChain checks it from then on.
-//
-// The older files of the chain need no such check: a prune or a trim changes
-// only the removed files above the newest file that is not removed, and a
-// coalesce into an older removed file keeps the data that the snapshot shows.
 func checkSnapshotNotRemoved(r *Replica, id string) error {
+	// A purge (coalesce or prune) and a trim set the removed mark of a
+	// snapshot before they change its data. UnmapAt can set the mark itself.
+	// A prune or a trim changes only the removed files above the newest file
+	// that is not removed. A coalesce into an older file keeps the data that
+	// the snapshot shows. If the replica saved every mark successfully, an
+	// unmarked snapshot is safe from purge and trim before this check. For
+	// this reason, the mark is read from the disk, not from the metadata that
+	// NewReadOnly read.
+	//
+	// This covers only purge and trim. An incremental restore and the receiver
+	// of a volume clone write snapshot files without the mark. Also,
+	// markDiskAsRemoved sets the mark in memory before it saves the mark. When
+	// the save fails, a purge or a trim can change the file without the mark
+	// on the disk.
 	var meta disk
-	if err := r.unmarshalFile(id+diskutil.DiskMetadataSuffix, &meta); err != nil {
+	if err := r.unmarshalFile(diskutil.GenerateSnapshotDiskMetaName(id), &meta); err != nil {
 		return errors.Wrapf(err, "failed to read the metadata of snapshot file %v", r.diskPath(id))
 	}
 	if meta.Removed {
 		return fmt.Errorf("cannot back up snapshot file %v: the snapshot is marked as removed, "+
-			"so a purge or trim can have changed its data before the backup started", r.diskPath(id))
+			"so a snapshot purge or trim can have changed its data", r.diskPath(id))
 	}
 	return nil
 }
@@ -236,9 +239,8 @@ func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
 	if err != nil {
 		return errors.Wrap(err, "cannot get working directory")
 	}
-	// NewReadOnly fails when a file of the chain has no .img file, as in a
-	// purge step between the removal of a file and the link of the file that
-	// replaces it. It does not create the missing file.
+	// A purge step can remove the .img file of a chain file before it links
+	// the replacement file. NewReadOnly then fails.
 	r, err := NewReadOnly(context.Background(), dir, id, rb.backingFile)
 	if err != nil {
 		return err
@@ -246,12 +248,14 @@ func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
 
 	chain, err := recordSnapshotChain(r)
 	if err == nil {
+		// The baseline cannot show a change before the open, so the removed
+		// mark is read after the baseline.
 		err = checkSnapshotNotRemoved(r, id)
 	}
 	if err != nil {
-		if errClose := r.Close(); errClose != nil {
-			logrus.WithError(errClose).Warnf("Failed to close snapshot %v after the failure to check the backup chain", id)
-		}
+		// A read-only replica writes no metadata, so this closes the same
+		// files as r.Close and has no error to return.
+		r.CloseWithoutWritingMetaData()
 		return err
 	}
 
@@ -289,14 +293,14 @@ func (rb *BackupStatus) ReadSnapshot(snapID, volumeID string, start int64, data 
 		return err
 	}
 
+	read := rb.readFiles.Load()
+	if read == nil {
+		return fmt.Errorf("cannot read snapshot %v of volume %v before CompareSnapshot: the files that the backup reads are not known yet", id, volumeID)
+	}
 	if _, err := rb.replica.ReadAt(data, start); err != nil {
 		return err
 	}
-	files := rb.snapshotChain
-	if read := rb.readFiles.Load(); read != nil {
-		files = *read
-	}
-	return checkSnapshotChain(files)
+	return checkSnapshotChain(*read)
 }
 
 func (rb *BackupStatus) CloseSnapshot(snapID, volumeID string) error {
@@ -374,12 +378,25 @@ func (rb *BackupStatus) CompareSnapshot(snapID, compareSnapID, volumeID string, 
 		}
 	}
 
-	// The location map comes from the files as they are now, so every file
-	// of the chain is checked here, also for an empty delta.
-	if err := checkSnapshotChain(chain); err != nil {
+	// The location map comes from the files as they are now. A coalesce into
+	// an unread ancestor cannot change the data of the backup. It writes only
+	// the sectors where its child has data. When the child belongs to the
+	// opened chain, these sectors map to the child or to a newer file. A purge
+	// or a trim that changes the backed-up snapshot, or that punches an older
+	// file, first marks the snapshot as removed.
+	//
+	// The backed-up snapshot is always checked, also when no sector maps to
+	// it. A punch of the snapshot before Preload removes its sectors from the
+	// map. Its removed mark is read again, because a trim must set it to punch
+	// an older file. On btrfs, a hole punch on a hole of the snapshot does not
+	// change its mtime. checkSnapshotNotRemoved tells what this does not cover.
+	readFiles := rb.replica.pinReadFiles(mappings, chain, byte(from))
+	if err := checkSnapshotChain(readFiles); err != nil {
 		return nil, err
 	}
-	readFiles := pinReadFiles(&rb.replica.volume, mappings, chain)
+	if err := checkSnapshotNotRemoved(rb.replica, id); err != nil {
+		return nil, err
+	}
 	rb.readFiles.Store(&readFiles)
 
 	return mappings, nil
