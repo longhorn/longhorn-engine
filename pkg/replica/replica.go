@@ -753,8 +753,10 @@ func (r *Replica) nextFile(parsePattern *regexp.Regexp, pattern, parent string) 
 	return fmt.Sprintf(pattern, index+1), nil
 }
 
+// openFile opens the file name in the replica directory. A read-only replica
+// does not create a missing file: a missing file of its chain is an error.
 func (r *Replica) openFile(name string, flag int) (types.DiffDisk, error) {
-	return sparse.NewDirectFileIoProcessor(r.diskPath(name), os.O_RDWR|flag, 06666, true)
+	return sparse.NewDirectFileIoProcessor(r.diskPath(name), os.O_RDWR|flag, 06666, !r.readOnly)
 }
 
 func (r *Replica) createNewHead(oldHead, parent, created string, size int64) (f types.DiffDisk, newDisk disk, rollbackFunc func() error, err error) {
@@ -1110,7 +1112,25 @@ func (r *Replica) updateParentDisk(name, oldParent string) error {
 	return err
 }
 
-func (r *Replica) openLiveChain() error {
+func (r *Replica) openLiveChain() (err error) {
+	defer func() {
+		if err == nil {
+			return
+		}
+		// Close the files that this function opened, and reset both lists to
+		// the state that construct made: index 0 stays a placeholder.
+		for i, f := range r.volume.files {
+			if f == nil {
+				continue
+			}
+			if errClose := f.Close(); errClose != nil {
+				logrus.WithError(errClose).Errorf("Failed to close disk %v after the failure to open the chain", r.activeDiskData[i].Name)
+			}
+		}
+		r.volume.files = []types.DiffDisk{nil}
+		r.activeDiskData = make([]*disk, 1)
+	}()
+
 	chain, err := r.Chain()
 	if err != nil {
 		return err
