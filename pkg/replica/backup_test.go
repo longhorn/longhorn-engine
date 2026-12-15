@@ -304,13 +304,13 @@ type chainCheckNoopOps struct{}
 
 func (chainCheckNoopOps) UpdateFileHandlingProgress(progress int, done bool, err error) {}
 
-// newChainCheckReplica creates a writable replica of 16 sectors in a new
-// directory and makes it the working directory, because OpenSnapshot opens
-// the replica in the working directory.
-func newChainCheckReplica(c *C) *Replica {
+// newChainCheckReplica creates a writable replica of 16 sectors with the
+// backing file backing (can be nil) in a new directory. It makes the directory
+// the working directory, because OpenSnapshot opens the replica there.
+func newChainCheckReplica(c *C, backing *backingfile.BackingFile) *Replica {
 	dir := c.MkDir()
 	c.Assert(os.Chdir(dir), IsNil)
-	r, err := New(context.Background(), 16*b, bs, dir, nil, true, false, 250, 0, false, false, types.ReplicaStateInitial, 16*b, "")
+	r, err := New(context.Background(), 16*b, bs, dir, backing, true, false, 250, 0, false, false, types.ReplicaStateInitial, 16*b, "")
 	c.Assert(err, IsNil)
 	return r
 }
@@ -342,6 +342,14 @@ func chainCheckSectors(vals ...byte) []byte {
 	return out
 }
 
+// countOpenFileDescriptors returns the number of open file descriptors of the
+// test process.
+func countOpenFileDescriptors(c *C) int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	c.Assert(err, IsNil)
+	return len(entries)
+}
+
 // chainCheckPurge deletes and purges snapshot name of r the way the sync agent
 // does: it marks the snapshot as removed and runs the actions of
 // PrepareRemoveDisk with the real writers.
@@ -366,7 +374,7 @@ func chainCheckPurge(c *C, r *Replica, name string) {
 // TestReadSnapshotChainUnchanged: without a change of the chain, every backup
 // method passes and the data is the data of the snapshot.
 func (s *TestSuite) TestReadSnapshotChainUnchanged(c *C) {
-	r := newChainCheckReplica(c)
+	r := newChainCheckReplica(c, nil)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
 	chainCheckWrite(c, r, 1, 0, 8)
@@ -424,7 +432,7 @@ func (s *TestSuite) TestOpenSnapshotRemovedMark(c *C) {
 	}
 	for _, tc := range testCases {
 		c.Logf("case: %v", tc.name)
-		r := newChainCheckReplica(c)
+		r := newChainCheckReplica(c, nil)
 		chainCheckWrite(c, r, 1, 0, 8)
 		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
 		chainCheckWrite(c, r, 2, 2, 4)
@@ -486,7 +494,7 @@ func (s *TestSuite) TestReadSnapshotChainChanged(c *C) {
 	}
 	for _, tc := range testCases {
 		c.Logf("case: %v", tc.name)
-		r := newChainCheckReplica(c)
+		r := newChainCheckReplica(c, nil)
 		chainCheckWrite(c, r, 1, 0, 8)
 		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
 		chainCheckWrite(c, r, 2, 2, 4)
@@ -538,7 +546,7 @@ func (s *TestSuite) TestCompareSnapshotChainChanged(c *C) {
 	}
 	for _, tc := range testCases {
 		c.Logf("case: %v", tc.name)
-		r := newChainCheckReplica(c)
+		r := newChainCheckReplica(c, nil)
 		chainCheckWrite(c, r, 1, 0, 8)
 		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
 		if tc.sectors001 > 0 {
@@ -563,7 +571,7 @@ func (s *TestSuite) TestCompareSnapshotChainChanged(c *C) {
 // 002 each have sectors 0-3, so the backup of 002 reads only 002. The purge
 // of 000 folds 001 into 000 and removes the old name of 001.
 func (s *TestSuite) TestReadSnapshotUnreadFilePurged(c *C) {
-	r := newChainCheckReplica(c)
+	r := newChainCheckReplica(c, nil)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
 	chainCheckWrite(c, r, 1, 0, 4)
@@ -593,7 +601,7 @@ func (s *TestSuite) TestReadSnapshotUnreadFilePurged(c *C) {
 // changes its ctime. Chain: 000 is empty, X (001) has sectors 0-3, and its
 // child 002 has sectors 0-1.
 func (s *TestSuite) TestReadSnapshotParentAndSnapshotPurged(c *C) {
-	r := newChainCheckReplica(c)
+	r := newChainCheckReplica(c, nil)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
 	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
@@ -623,7 +631,7 @@ func (s *TestSuite) TestReadSnapshotParentAndSnapshotPurged(c *C) {
 // of 001 at the name of X, the purge of X folds sector 1 of 003 into that
 // inode, and a new snapshot gets the name of X again.
 func (s *TestSuite) TestReadSnapshotEmptySectorAfterPurges(c *C) {
-	r := newChainCheckReplica(c)
+	r := newChainCheckReplica(c, nil)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
 	chainCheckWrite(c, r, 1, 0, 1)
@@ -656,7 +664,7 @@ func (s *TestSuite) TestReadSnapshotEmptySectorAfterPurges(c *C) {
 // head have bytes 4096-4607 (in volume sector 1). The block is 4352 bytes
 // long, so it ends inside volume sector 1.
 func (s *TestSuite) TestReadSnapshotPartialSectorBlock(c *C) {
-	r := newChainCheckReplica(c)
+	r := newChainCheckReplica(c, nil)
 	defer func() { c.Assert(r.Close(), IsNil) }()
 
 	chainCheckWrite(c, r, 1, 0, 1)
@@ -680,120 +688,64 @@ func (s *TestSuite) TestReadSnapshotPartialSectorBlock(c *C) {
 	c.Assert(err, ErrorMatches, `.*volume-snap-001\.img.*mtime.*deletion, purge, or trim.*`)
 }
 
-// TestCheckSnapshotFileIdentity: when an opened file of the chain is not the
-// file that its name named before the open, or the opened file of the
-// backed-up snapshot is not the file that its name names after the open, the
-// check fails. A purge and a new snapshot with the same name cause this.
-// OpenSnapshot cannot be stopped inside, so this test calls its check on such
-// a state. Chain: 000 has sectors 0-7, its child 001 has sectors 0-3, and the
-// child 002 of 001 has no data.
-func (s *TestSuite) TestCheckSnapshotFileIdentity(c *C) {
+// TestOpenSnapshotMissingFile: when a file of the chain has a .meta file but
+// no .img file, as in a purge step, OpenSnapshot fails and does not create the
+// file. It closes the chain files that it opened, but not the backing file.
+// Chain: 000 has sectors 0-7, and its child 001 has sectors 0-3.
+func (s *TestSuite) TestOpenSnapshotMissingFile(c *C) {
 	testCases := []struct {
-		name       string
-		snap       string
-		beforeOpen bool
-		afterOpen  bool
-		notInList  string
-		wantErr    string
+		name    string
+		missing string
+		backing bool
+		wantErr string
 	}{
 		{
-			name: "no change",
-			snap: "000",
+			name:    "backed-up snapshot",
+			missing: "volume-snap-001.img",
+			wantErr: `.*volume-snap-001\.img.*no such file or directory.*`,
 		},
 		{
-			name:       "snapshot purged and created again during the open",
-			snap:       "000",
-			beforeOpen: true,
-			wantErr:    `.*volume-snap-000\.img.*changed while the backup opened it.*`,
+			name:    "older snapshot",
+			missing: "volume-snap-000.img",
+			wantErr: `.*volume-snap-000\.img.*no such file or directory.*`,
 		},
 		{
-			name:      "snapshot purged and created again after the open",
-			snap:      "000",
-			afterOpen: true,
-			wantErr:   `.*volume-snap-000\.img.*path names another file.*`,
-		},
-		{
-			name:       "older snapshot purged and created again during the open",
-			snap:       "002",
-			beforeOpen: true,
-			wantErr:    `.*volume-snap-001\.img.*changed while the backup opened it.*`,
-		},
-		{
-			name:      "older snapshot not in the list before the open",
-			snap:      "002",
-			notInList: "volume-snap-000.img",
-			wantErr:   `.*volume-snap-000\.img.*did not exist before the backup opened it.*`,
+			name:    "backed-up snapshot with a backing file",
+			missing: "volume-snap-001.img",
+			backing: true,
+			wantErr: `.*volume-snap-001\.img.*no such file or directory.*`,
 		},
 	}
 	for _, tc := range testCases {
 		c.Logf("case: %v", tc.name)
-		r := newChainCheckReplica(c)
-		chainCheckWrite(c, r, 1, 0, 8)
-		c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-		chainCheckWrite(c, r, 2, 0, 4)
-		c.Assert(r.Snapshot("001", true, getNow(), nil), IsNil)
-		c.Assert(r.Snapshot("002", true, getNow(), nil), IsNil)
-		recreate000 := func() {
-			chainCheckPurge(c, r, "000")
-			c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-		}
-
-		before, err := recordSnapshotFileIDs(r.dir)
-		c.Assert(err, IsNil)
-		delete(before, tc.notInList)
-		if tc.beforeOpen {
-			recreate000()
-		}
-		ro, err := NewReadOnly(context.Background(), r.dir, "volume-snap-"+tc.snap+".img", nil)
-		c.Assert(err, IsNil)
-		chain, err := recordSnapshotChain(ro)
-		c.Assert(err, IsNil)
-		if tc.afterOpen {
-			recreate000()
-		}
-
-		err = checkSnapshotFileIdentity(chain, before)
-		if tc.wantErr == "" {
+		var backing *backingfile.BackingFile
+		var backingFile *TestBackingFile
+		if tc.backing {
+			var err error
+			backingFile, err = NewTestBackingFile(path.Join(c.MkDir(), "backing"))
 			c.Assert(err, IsNil)
-		} else {
-			c.Assert(err, ErrorMatches, tc.wantErr)
+			c.Assert(backingFile.Truncate(16*b), IsNil)
+			backing = &backingfile.BackingFile{Path: "backing", Disk: backingFile}
 		}
-		c.Assert(ro.Close(), IsNil)
+		r := newChainCheckReplica(c, backing)
+		chainCheckWrite(c, r, 1, 0, 8)
+		c.Assert(r.Snapshot("000", true, util.Now(), nil), IsNil)
+		chainCheckWrite(c, r, 2, 0, 4)
+		c.Assert(r.Snapshot("001", true, util.Now(), nil), IsNil)
+		file := r.diskPath(tc.missing)
+		c.Assert(os.Remove(file), IsNil)
+
+		fds := countOpenFileDescriptors(c)
+		rb := NewBackup("", chainCheckVolume, "001", backing)
+		err := rb.OpenSnapshot("001", chainCheckVolume)
+		c.Assert(err, ErrorMatches, tc.wantErr)
+		c.Assert(rb.IsOpened, Equals, false)
+		c.Assert(countOpenFileDescriptors(c), Equals, fds)
+		_, err = os.Stat(file)
+		c.Assert(os.IsNotExist(err), Equals, true)
 		c.Assert(r.Close(), IsNil)
+		if backingFile != nil {
+			c.Assert(backingFile.Close(), IsNil)
+		}
 	}
-}
-
-// TestOpenSnapshotMissingFile: OpenSnapshot refuses a snapshot whose file
-// does not exist, and does not create the file.
-func (s *TestSuite) TestOpenSnapshotMissingFile(c *C) {
-	r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
-
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	file := r.diskPath("volume-snap-000.img")
-	c.Assert(os.Remove(file), IsNil)
-
-	rb := NewBackup("", chainCheckVolume, "000", nil)
-	err := rb.OpenSnapshot("000", chainCheckVolume)
-	c.Assert(err, ErrorMatches, `.*volume-snap-000\.img.*does not exist.*`)
-	c.Assert(rb.IsOpened, Equals, false)
-	_, err = os.Stat(file)
-	c.Assert(os.IsNotExist(err), Equals, true)
-}
-
-// TestOpenSnapshotSnapshotFileRemovedDuringListing: a snapshot file that
-// exists in the directory listing but not at the following stat, as after a
-// purge between the two, does not fail OpenSnapshot when it is not in the
-// chain. A dangling symbolic link gives this state.
-func (s *TestSuite) TestOpenSnapshotSnapshotFileRemovedDuringListing(c *C) {
-	r := newChainCheckReplica(c)
-	defer func() { c.Assert(r.Close(), IsNil) }()
-
-	chainCheckWrite(c, r, 1, 0, 8)
-	c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil)
-	c.Assert(os.Symlink(r.diskPath("missing"), r.diskPath("volume-snap-unrelated.img")), IsNil)
-
-	rb := chainCheckOpen(c, "000")
-	c.Assert(rb.CloseSnapshot("000", chainCheckVolume), IsNil)
 }

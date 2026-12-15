@@ -753,8 +753,10 @@ func (r *Replica) nextFile(parsePattern *regexp.Regexp, pattern, parent string) 
 	return fmt.Sprintf(pattern, index+1), nil
 }
 
+// openFile opens the file name in the replica directory. A read-only replica
+// does not create a missing file: a missing file of its chain is an error.
 func (r *Replica) openFile(name string, flag int) (types.DiffDisk, error) {
-	return sparse.NewDirectFileIoProcessor(r.diskPath(name), os.O_RDWR|flag, 06666, true)
+	return sparse.NewDirectFileIoProcessor(r.diskPath(name), os.O_RDWR|flag, 06666, !r.readOnly)
 }
 
 func (r *Replica) createNewHead(oldHead, parent, created string, size int64) (f types.DiffDisk, newDisk disk, rollbackFunc func() error, err error) {
@@ -1124,6 +1126,13 @@ func (r *Replica) openLiveChain() error {
 		parent := chain[i]
 		f, err := r.openFile(parent, 0)
 		if err != nil {
+			// The backing file is not in r.volume.files yet, so close every
+			// file after the nil entry.
+			for j := 1; j < len(r.volume.files); j++ {
+				if errClose := r.volume.files[j].Close(); errClose != nil {
+					logrus.WithError(errClose).Errorf("Failed to close disk %v after the failure to open the chain", r.activeDiskData[j].Name)
+				}
+			}
 			return err
 		}
 

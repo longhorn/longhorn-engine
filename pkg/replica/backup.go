@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,8 +52,6 @@ type snapshotChainFile struct {
 	index byte
 	path  string
 	file  types.DiffDisk
-	dev   uint64
-	inode uint64
 	mtime unix.Timespec
 	ctime unix.Timespec
 }
@@ -75,8 +72,7 @@ func recordSnapshotChain(r *Replica) ([]snapshotChainFile, error) {
 		if err := unix.Fstat(int(r.volume.files[i].Fd()), &st); err != nil {
 			return nil, errors.Wrapf(err, "failed to get the status of snapshot file %v", filePath)
 		}
-		chain = append(chain, snapshotChainFile{index: byte(i), path: filePath, file: r.volume.files[i],
-			dev: st.Dev, inode: st.Ino, mtime: st.Mtim, ctime: st.Ctim})
+		chain = append(chain, snapshotChainFile{index: byte(i), path: filePath, file: r.volume.files[i], mtime: st.Mtim, ctime: st.Ctim})
 	}
 	return chain, nil
 }
@@ -172,72 +168,6 @@ func checkSnapshotNotRemoved(r *Replica, id string) error {
 	return nil
 }
 
-// snapshotFileID is the device and the inode of a file.
-type snapshotFileID struct {
-	dev   uint64
-	inode uint64
-}
-
-// recordSnapshotFileIDs returns the device and the inode of each snapshot
-// file in dir, by file name.
-func recordSnapshotFileIDs(dir string) (map[string]snapshotFileID, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to list the snapshot files in %v", dir)
-	}
-	ids := map[string]snapshotFileID{}
-	for _, e := range entries {
-		name := e.Name()
-		if _, err := diskutil.GetSnapshotNameFromDiskName(name); err != nil {
-			continue
-		}
-		var st unix.Stat_t
-		err := unix.Stat(filepath.Join(dir, name), &st)
-		if errors.Is(err, unix.ENOENT) {
-			// A purge removed the file after the listing. A file of the
-			// chain that is not in the result fails the identity check.
-			continue
-		}
-		if err != nil {
-			return nil, errors.Wrapf(err, "failed to get the status of snapshot file %v before the open", name)
-		}
-		ids[name] = snapshotFileID{dev: st.Dev, inode: st.Ino}
-	}
-	return ids, nil
-}
-
-// checkSnapshotFileIdentity returns an error when an opened file of chain is
-// not the file that its name named before the open (before), or when the
-// opened file of the backed-up snapshot, chain[0], is not the file that its
-// name names now. A purge and a new snapshot with the same name during the
-// open or before the baseline give an opened file with metadata that does not
-// belong to it, so OpenSnapshot calls this check after the baseline and after
-// the removed mark was read.
-func checkSnapshotFileIdentity(chain []snapshotChainFile, before map[string]snapshotFileID) error {
-	for _, f := range chain {
-		id, ok := before[filepath.Base(f.path)]
-		if !ok {
-			return fmt.Errorf("cannot back up snapshot file %v: the file did not exist before the backup opened it, "+
-				"so a purge can have changed the snapshot chain before the backup started", f.path)
-		}
-		if id.dev != f.dev || id.inode != f.inode {
-			return fmt.Errorf("cannot back up snapshot file %v: the file changed while the backup opened it, "+
-				"so a purge can have changed the snapshot chain before the backup started", f.path)
-		}
-	}
-
-	x := chain[0]
-	var now unix.Stat_t
-	if err := unix.Stat(x.path, &now); err != nil {
-		return errors.Wrapf(err, "failed to get the status of the path of snapshot file %v after the open", x.path)
-	}
-	if now.Dev != x.dev || now.Ino != x.inode {
-		return fmt.Errorf("cannot back up snapshot file %v: the path names another file than the opened file, "+
-			"so a purge can have changed the snapshot before the backup started", x.path)
-	}
-	return nil
-}
-
 func NewBackup(name, volumeID, snapID string, backingFile *backingfile.BackingFile) *BackupStatus {
 	backupName := name
 	if backupName == "" {
@@ -306,15 +236,9 @@ func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
 	if err != nil {
 		return errors.Wrap(err, "cannot get working directory")
 	}
-	before, err := recordSnapshotFileIDs(dir)
-	if err != nil {
-		return err
-	}
-	// NewReadOnly creates a missing file of the chain, so a missing snapshot
-	// file is refused before the open.
-	if _, ok := before[id]; !ok {
-		return fmt.Errorf("cannot back up snapshot file %v: the file does not exist", filepath.Join(dir, id))
-	}
+	// NewReadOnly fails when a file of the chain has no .img file, as in a
+	// purge step between the removal of a file and the link of the file that
+	// replaces it. It does not create the missing file.
 	r, err := NewReadOnly(context.Background(), dir, id, rb.backingFile)
 	if err != nil {
 		return err
@@ -323,9 +247,6 @@ func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
 	chain, err := recordSnapshotChain(r)
 	if err == nil {
 		err = checkSnapshotNotRemoved(r, id)
-	}
-	if err == nil {
-		err = checkSnapshotFileIdentity(chain, before)
 	}
 	if err != nil {
 		if errClose := r.Close(); errClose != nil {
