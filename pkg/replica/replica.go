@@ -1112,7 +1112,25 @@ func (r *Replica) updateParentDisk(name, oldParent string) error {
 	return err
 }
 
-func (r *Replica) openLiveChain() error {
+func (r *Replica) openLiveChain() (err error) {
+	defer func() {
+		if err == nil {
+			return
+		}
+		// Close the files that this function opened, and reset both lists to
+		// the state that construct made: index 0 stays a placeholder.
+		for i, f := range r.volume.files {
+			if f == nil {
+				continue
+			}
+			if errClose := f.Close(); errClose != nil {
+				logrus.WithError(errClose).Errorf("Failed to close disk %v after the failure to open the chain", r.activeDiskData[i].Name)
+			}
+		}
+		r.volume.files = []types.DiffDisk{nil}
+		r.activeDiskData = make([]*disk, 1)
+	}()
+
 	chain, err := r.Chain()
 	if err != nil {
 		return err
@@ -1126,13 +1144,6 @@ func (r *Replica) openLiveChain() error {
 		parent := chain[i]
 		f, err := r.openFile(parent, 0)
 		if err != nil {
-			// The backing file is not in r.volume.files yet, so close every
-			// file after the nil entry.
-			for j := 1; j < len(r.volume.files); j++ {
-				if errClose := r.volume.files[j].Close(); errClose != nil {
-					logrus.WithError(errClose).Errorf("Failed to close disk %v after the failure to open the chain", r.activeDiskData[j].Name)
-				}
-			}
 			return err
 		}
 
