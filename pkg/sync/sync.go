@@ -532,6 +532,10 @@ func (t *Task) AddReplica(volumeSize, volumeCurrentSize int64, address, instance
 		return err
 	}
 
+	if err := t.foldTargetOnlySnapshots(toClient, fromAddressMap, localSync, grpcTimeoutSeconds); err != nil {
+		return err
+	}
+
 	resp, err := t.client.ReplicaPrepareRebuild(address, instanceName)
 	if err != nil {
 		return err
