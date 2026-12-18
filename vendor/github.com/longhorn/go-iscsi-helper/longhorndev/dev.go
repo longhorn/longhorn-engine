@@ -11,6 +11,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	lhnet "github.com/longhorn/go-common-libs/net"
+
 	"github.com/longhorn/go-iscsi-helper/iscsidev"
 	"github.com/longhorn/go-iscsi-helper/types"
 	"github.com/longhorn/go-iscsi-helper/util"
@@ -33,6 +35,7 @@ type LonghornDevice struct {
 	scsiTimeout               int64
 	iscsiAbortTimeout         int64
 	iscsiTargetRequestTimeout int64
+	options                   iscsidev.DeviceOptions
 
 	scsiDevice *iscsidev.Device
 	// deviceReady is set only after iSCSI discovery and createDev() both
@@ -63,10 +66,24 @@ type DeviceCreator interface {
 
 type LonghornDeviceCreator struct{}
 
+// NewDevice creates a Longhorn device with no IP family preference.
+//
+// Deprecated: use NewDeviceWithOptions.
 func (ldc *LonghornDeviceCreator) NewDevice(name string, size int64, frontend string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout int64) (DeviceService, error) {
+	return ldc.NewDeviceWithOptions(name, size, frontend, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout, iscsidev.DeviceOptions{})
+}
+
+// NewDeviceWithOptions is NewDevice with extra options, such as the IP family
+// of the iSCSI portal.
+func (ldc *LonghornDeviceCreator) NewDeviceWithOptions(name string, size int64, frontend string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout int64, options iscsidev.DeviceOptions) (DeviceService, error) {
 	if name == "" || size == 0 {
 		return nil, fmt.Errorf("invalid parameter for creating Longhorn device")
 	}
+	family, err := lhnet.ParseIPFamily(string(options.IPFamily))
+	if err != nil {
+		return nil, err
+	}
+	options.IPFamily = family
 	dev := &LonghornDevice{
 		RWMutex:                   &sync.RWMutex{},
 		name:                      name,
@@ -74,6 +91,7 @@ func (ldc *LonghornDeviceCreator) NewDevice(name string, size int64, frontend st
 		scsiTimeout:               scsiTimeout,
 		iscsiAbortTimeout:         iscsiAbortTimeout,
 		iscsiTargetRequestTimeout: iscsiTargetRequestTimeout,
+		options:                   options,
 	}
 	if err := dev.SetFrontend(frontend); err != nil {
 		return nil, err
@@ -100,7 +118,7 @@ func (d *LonghornDevice) InitDevice() error {
 // call with lock hold
 func (d *LonghornDevice) initScsiDevice() error {
 	bsOpts := fmt.Sprintf("size=%v;request_timeout=%v", d.size, d.iscsiTargetRequestTimeout)
-	scsiDev, err := iscsidev.NewDevice(d.name, d.GetSocketPath(), "longhorn", bsOpts, d.scsiTimeout, d.iscsiAbortTimeout)
+	scsiDev, err := iscsidev.NewDeviceWithOptions(d.name, d.GetSocketPath(), "longhorn", bsOpts, d.scsiTimeout, d.iscsiAbortTimeout, d.options)
 	if err != nil {
 		return err
 	}

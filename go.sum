@@ -137,10 +137,10 @@ github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9 h1:emWuiCpUcHWwOnnCMFSWcksKuga5PXgNbuudp9z/R8s=
 github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9/go.mod h1:+9Rq12i6DY3iMnwMIVMV3/iaqd6+36bxVQZGeeduXQM=
-github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1 h1:NfKFCNFsGaeyAZDlE2cVpEw2wY3khV9MDGhf66iSskw=
-github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1/go.mod h1:Jfdw0VI/E9V3O2OwZ/IE2BPOLpkvANi9oz+VSMTyv60=
-github.com/longhorn/go-iscsi-helper v0.0.0-20261111091915-a9bc4284e8cf h1:yc32uQG2aLr/SVlPwlCAcMG9BX3SHvGVYooUak5cIQ0=
-github.com/longhorn/go-iscsi-helper v0.0.0-20261111091915-a9bc4284e8cf/go.mod h1:3BEiRrrNXUWmHxuiw+ZPkDFja5OVBm1n8BYidb2hQYs=
+github.com/longhorn/go-common-libs v0.0.0-20261218042725-9a348eac49b2 h1:Vl5qnWC7NzvzYdx6qwxMbKjHmYuUAFHhilQUvO75neE=
+github.com/longhorn/go-common-libs v0.0.0-20261218042725-9a348eac49b2/go.mod h1:s/eaXTTSu/6dAQrYFwubdaJOhHPpQzbrm/w0eEYybwM=
+github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6 h1:igYzLTAjMa1M8A1YcCxkwHK3F6yQPo5hI4FVlk60PN8=
+github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6/go.mod h1:AdYE/1wu7p1FuKUw+TeC4na3IwbSAB1gf5OphdWalUs=
 github.com/longhorn/sparse-tools v0.0.0-20261022004111-a7caacc40965 h1:082mjqY6STBnO4SEN7DBG+NubfUeyMlgwEQhOxC6T1o=
 github.com/longhorn/sparse-tools v0.0.0-20261022004111-a7caacc40965/go.mod h1:d8l9nyC8No3PIfYHwZunnBj88y5M4sDM+h6uZyTtaNk=
 github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf h1:yY4WuDKME+/QCn2YL+k32A+z0jQl0GClYQUOdGH5NZk=
