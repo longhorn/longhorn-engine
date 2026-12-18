@@ -8,6 +8,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	lhnet "github.com/longhorn/go-common-libs/net"
 	lhns "github.com/longhorn/go-common-libs/ns"
 	lhtypes "github.com/longhorn/go-common-libs/types"
 
@@ -35,6 +36,12 @@ type IscsiDeviceParameters struct {
 	IscsiAbortTimeout int64
 }
 
+// DeviceOptions configures a new iSCSI attachment. An empty IPFamily means no
+// preference. A volume that is already attached keeps its portal.
+type DeviceOptions struct {
+	IPFamily lhnet.IPFamily
+}
+
 type Device struct {
 	Target       string
 	KernelDevice *lhtypes.BlockDeviceInfo
@@ -46,12 +53,29 @@ type Device struct {
 	BSType      string
 	BSOpts      string
 
+	options DeviceOptions
+
 	targetID int
 
 	nsexec *lhns.Executor
 }
 
+// NewDevice creates a device with no IP family preference.
+//
+// Deprecated: use NewDeviceWithOptions.
 func NewDevice(name, backingFile, bsType, bsOpts string, scsiTimeout, iscsiAbortTimeout int64) (*Device, error) {
+	return NewDeviceWithOptions(name, backingFile, bsType, bsOpts, scsiTimeout, iscsiAbortTimeout, DeviceOptions{})
+}
+
+// NewDeviceWithOptions creates a device with an explicit attachment policy.
+// It rejects an invalid IP family.
+func NewDeviceWithOptions(name, backingFile, bsType, bsOpts string, scsiTimeout, iscsiAbortTimeout int64, options DeviceOptions) (*Device, error) {
+	family, err := lhnet.ParseIPFamily(string(options.IPFamily))
+	if err != nil {
+		return nil, err
+	}
+	options.IPFamily = family
+
 	namespaces := []lhtypes.Namespace{lhtypes.NamespaceMnt, lhtypes.NamespaceNet}
 	nsexec, err := lhns.NewNamespaceExecutor(util.ISCSIdProcess, lhtypes.HostProcDirectory, namespaces)
 	if err != nil {
@@ -70,6 +94,7 @@ func NewDevice(name, backingFile, bsType, bsOpts string, scsiTimeout, iscsiAbort
 		BSType:      bsType,
 		BSOpts:      bsOpts,
 		nsexec:      nsexec,
+		options:     options,
 	}
 	return dev, nil
 }
@@ -145,14 +170,11 @@ func (dev *Device) StartInitator() error {
 	}
 	defer lock.Unlock()
 
-	if err := dev.startInitiatorNoLock(); err != nil {
-		return err
-	}
-
-	localIP, err := util.GetIPToHost()
+	localIP, err := dev.startInitiatorNoLock()
 	if err != nil {
 		return err
 	}
+	logrus.Infof("Logged in to target %v on portal %v (requested IP family %q)", dev.Target, localIP, dev.options.IPFamily)
 
 	kernelDev, err := iscsi.ScanAndGetDevice(localIP, dev.Target, TargetLunID, dev.ScsiTimeout, dev.nsexec)
 	if err != nil {
@@ -164,15 +186,16 @@ func (dev *Device) StartInitator() error {
 }
 
 // startInitiatorNoLock requires LockFile to keep discovery, configuration, and
-// login serialized with other initiator operations on the node.
-func (dev *Device) startInitiatorNoLock() error {
+// login serialized with other initiator operations on the node. It returns the
+// local IP of the portal that it logged in to.
+func (dev *Device) startInitiatorNoLock() (string, error) {
 	if err := iscsi.CheckForInitiatorExistence(dev.nsexec); err != nil {
-		return err
+		return "", err
 	}
 
-	localIP, err := util.GetIPToHost()
+	localIP, err := util.GetIPToHostByFamily(dev.options.IPFamily)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// Setup initiator
@@ -195,9 +218,12 @@ func (dev *Device) startInitiatorNoLock() error {
 		time.Sleep(RetryIntervalSCSI)
 	}
 	if err := iscsi.UpdateIscsiDeviceAbortTimeout(dev.Target, dev.IscsiAbortTimeout, dev.nsexec); err != nil {
-		return err
+		return "", err
 	}
-	return iscsi.LoginTarget(localIP, dev.Target, dev.nsexec)
+	if err := iscsi.LoginTarget(localIP, dev.Target, dev.nsexec); err != nil {
+		return "", err
+	}
+	return localIP, nil
 }
 
 // ReloadInitiator does nothing for the iSCSI initiator/target except for
@@ -276,12 +302,16 @@ func (dev *Device) RefreshInitiator() error {
 	return iscsi.RescanTarget(ip, dev.Target, dev.nsexec)
 }
 
-// getInitiatorIP preserves the portal of an attached volume on reload/rescan.
-// When the session portal cannot be determined, warn and use the pod IP.
+// getInitiatorIP returns the portal IP the attached volume already uses, or a
+// new one if that cannot be found.
 func (dev *Device) getInitiatorIP() (string, error) {
-	return getInitiatorIP(dev.Target, func(target string) (string, error) {
+	sessionPortalIP := func(target string) (string, error) {
 		return iscsi.GetTargetSessionIP(target, dev.nsexec)
-	}, util.GetIPToHost)
+	}
+	newPortalIP := func() (string, error) {
+		return util.GetIPToHostByFamily(dev.options.IPFamily)
+	}
+	return getInitiatorIP(dev.Target, sessionPortalIP, newPortalIP)
 }
 
 func getInitiatorIP(target string, sessionIP func(string) (string, error), newAttachmentPortalIP func() (string, error)) (string, error) {
