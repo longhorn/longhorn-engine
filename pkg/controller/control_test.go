@@ -1170,7 +1170,8 @@ func (s *TestSuite) TestAlignedWriteWaitsForUnalignedWriteInWOMode(c *C) {
 }
 
 // TestNewController checks that the controller keeps the IP family, and that
-// StartFrontend creates the frontend again with the same family.
+// StartFrontend creates the frontend again with the family that NewFrontend
+// gives to that frontend type.
 func (s *TestSuite) TestNewController(c *C) {
 	timeout := 542 * time.Second
 	tests := []struct {
@@ -1178,11 +1179,13 @@ func (s *TestSuite) TestNewController(c *C) {
 		frontend string
 		family   lhnet.IPFamily
 		want     lhnet.IPFamily
+		// wantFrontend is the family of the created tgt frontend.
+		wantFrontend lhnet.IPFamily
 	}{
-		{name: "blockdev default", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyUnspecified, want: lhnet.IPFamilyUnspecified},
-		{name: "blockdev ipv4", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv4, want: lhnet.IPFamilyIPv4},
-		{name: "blockdev ipv6", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6},
-		{name: "iscsi ipv6", frontend: types.EngineFrontendISCSI, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6},
+		{name: "blockdev default", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyUnspecified, want: lhnet.IPFamilyUnspecified, wantFrontend: lhnet.IPFamilyUnspecified},
+		{name: "blockdev ipv4", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv4, want: lhnet.IPFamilyIPv4, wantFrontend: lhnet.IPFamilyIPv4},
+		{name: "blockdev ipv6", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6, wantFrontend: lhnet.IPFamilyIPv6},
+		{name: "iscsi ipv6", frontend: types.EngineFrontendISCSI, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6, wantFrontend: lhnet.IPFamilyUnspecified},
 	}
 	for _, tt := range tests {
 		comment := Commentf("%s", tt.name)
@@ -1196,7 +1199,7 @@ func (s *TestSuite) TestNewController(c *C) {
 		// configures it without any host/iSCSI operations.
 		controller.frontend = nil
 		c.Assert(controller.StartFrontend(tt.frontend), IsNil, comment)
-		want := tgt.New(tt.frontend, defaultScsiTimeout, defaultIscsiAbortTimeout, timeout, tt.want)
+		want := tgt.New(tt.frontend, defaultScsiTimeout, defaultIscsiAbortTimeout, timeout, tt.wantFrontend)
 		c.Assert(controller.frontend, DeepEquals, want, comment)
 	}
 }

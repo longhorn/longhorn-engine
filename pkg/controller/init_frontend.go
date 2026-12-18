@@ -29,7 +29,8 @@ const (
 )
 
 // NewFrontend creates the frontend of frontendType. For tgt-blockdev, the family
-// sets the IP family of the portal that a new iSCSI login uses; other frontends ignore it.
+// sets the IP family of the portal that a new iSCSI login uses. The other
+// frontends do not get the family.
 func NewFrontend(frontendType string, iscsiTargetRequestTimeout time.Duration, family lhnet.IPFamily) (types.Frontend, error) {
 	switch frontendType {
 	case "rest":
@@ -39,7 +40,10 @@ func NewFrontend(frontendType string, iscsiTargetRequestTimeout time.Duration, f
 	case devtypes.FrontendTGTBlockDev:
 		return tgt.New(devtypes.FrontendTGTBlockDev, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout, family), nil
 	case devtypes.FrontendTGTISCSI:
-		return tgt.New(devtypes.FrontendTGTISCSI, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout, family), nil
+		// tgt-iscsi creates only the iSCSI target. An initiator outside the
+		// engine logs in to it, so no portal is selected here and the family
+		// has no effect. Pass the unspecified family to show this.
+		return tgt.New(devtypes.FrontendTGTISCSI, defaultScsiTimeout, defaultIscsiAbortTimeout, iscsiTargetRequestTimeout, lhnet.IPFamilyUnspecified), nil
 	default:
 		return nil, fmt.Errorf("unsupported frontend type: %v", frontendType)
 	}
