@@ -242,11 +242,14 @@ func (c *blockCipher) encrypt(rs io.ReadSeeker) (io.ReadSeeker, error) {
 }
 
 func (c *blockCipher) decrypt(data []byte) ([]byte, error) {
-	plaintext, err := sio.DecryptBuffer(make([]byte, 0, len(data)), data, c.sioConfig())
-	if err != nil {
+	// DecryptBuffer parses a DARE header with src[:16] before checking that the slice is long
+	// enough. A 1-byte buffer whose capacity is below 16 panics instead of returning an error,
+	// which would kill the restore worker. The streaming reader checks the package length first.
+	var buf bytes.Buffer
+	if _, err := sio.Decrypt(&buf, bytes.NewReader(data), c.sioConfig()); err != nil {
 		return nil, ErrBackupDecryptionFailed
 	}
-	return plaintext, nil
+	return buf.Bytes(), nil
 }
 
 func getEncryptionPath(volumeName string) string {
@@ -268,15 +271,12 @@ func loadVolumeCipher(driver BackupStoreDriver, volumeName string, cfg *Encrypti
 // volumeHasBlocks reports whether any block was ever written for the volume, including
 // blocks left behind by a backup that failed before it completed.
 func volumeHasBlocks(driver BackupStoreDriver, volumeName string) (bool, error) {
-	blockPath := getBlockPath(volumeName)
-	dirs, err := driver.List(blockPath)
+	// List errors must fail the backup. FileExists checks one object key, not the blocks
+	// directory, so a failed listing of an existing plaintext backup would look empty and
+	// the next request could encrypt on top of those blocks.
+	dirs, err := driver.List(getBlockPath(volumeName))
 	if err != nil {
-		// Filesystem drivers return an error for a missing directory. Treat the error as
-		// "no blocks" only when the directory is really absent.
-		if driver.FileExists(blockPath) {
-			return false, errors.Wrapf(err, "failed to list blocks of volume %v", volumeName)
-		}
-		return false, nil
+		return false, errors.Wrapf(err, "failed to list blocks of volume %v", volumeName)
 	}
 	return len(dirs) > 0, nil
 }
