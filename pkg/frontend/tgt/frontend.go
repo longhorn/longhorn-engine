@@ -7,7 +7,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/longhorn/go-iscsi-helper/iscsidev"
 	"github.com/longhorn/go-iscsi-helper/longhorndev"
+
+	lhnet "github.com/longhorn/go-common-libs/net"
+
 	"github.com/longhorn/longhorn-engine/pkg/frontend/socket"
 	"github.com/longhorn/longhorn-engine/pkg/types"
 	"github.com/longhorn/longhorn-engine/pkg/util"
@@ -28,9 +32,12 @@ type Tgt struct {
 	scsiTimeout               time.Duration
 	iscsiAbortTimeout         time.Duration
 	iscsiTargetRequestTimeout time.Duration
+	deviceOptions             iscsidev.DeviceOptions
 }
 
-func New(frontendName string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout time.Duration) types.Frontend {
+// New creates the tgt frontend. Init and Upgrade use the family for the new
+// device.
+func New(frontendName string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout time.Duration, family lhnet.IPFamily) types.Frontend {
 	s := socket.New()
 	t := &Tgt{
 		s:                         s,
@@ -38,6 +45,7 @@ func New(frontendName string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequest
 		scsiTimeout:               scsiTimeout,
 		iscsiAbortTimeout:         iscsiAbortTimeout,
 		iscsiTargetRequestTimeout: iscsiTargetRequestTimeout,
+		deviceOptions:             iscsidev.DeviceOptions{IPFamily: family},
 	}
 	t.isUp.Store(false)
 	return t
@@ -52,11 +60,7 @@ func (t *Tgt) Init(name string, size, sectorSize int64) error {
 		return err
 	}
 
-	ldc := longhorndev.LonghornDeviceCreator{}
-	dev, err := ldc.NewDevice(name, size, t.frontendName,
-		int64(t.scsiTimeout.Seconds()),
-		int64(t.iscsiAbortTimeout.Seconds()),
-		int64(t.iscsiTargetRequestTimeout.Seconds()))
+	dev, err := t.newDevice(name, size)
 	if err != nil {
 		return err
 	}
@@ -136,11 +140,7 @@ func (t *Tgt) Endpoint() string {
 }
 
 func (t *Tgt) Upgrade(name string, size, sectorSize int64, rwu types.ReaderWriterUnmapperAt) error {
-	ldc := longhorndev.LonghornDeviceCreator{}
-	dev, err := ldc.NewDevice(name, size, t.frontendName,
-		int64(t.scsiTimeout.Seconds()),
-		int64(t.iscsiAbortTimeout.Seconds()),
-		int64(t.iscsiTargetRequestTimeout.Seconds()))
+	dev, err := t.newDevice(name, size)
 	if err != nil {
 		return err
 	}
@@ -166,6 +166,15 @@ func (t *Tgt) Upgrade(name string, size, sectorSize int64, rwu types.ReaderWrite
 	logrus.Infof("engine: Finish upgrading for %v", name)
 
 	return nil
+}
+
+// newDevice is shared by Init and Upgrade so neither loses attachment options.
+func (t *Tgt) newDevice(name string, size int64) (longhorndev.DeviceService, error) {
+	ldc := longhorndev.LonghornDeviceCreator{}
+	return ldc.NewDeviceWithOptions(name, size, t.frontendName,
+		int64(t.scsiTimeout.Seconds()),
+		int64(t.iscsiAbortTimeout.Seconds()),
+		int64(t.iscsiTargetRequestTimeout.Seconds()), t.deviceOptions)
 }
 
 func (t *Tgt) Expand(size int64) error {

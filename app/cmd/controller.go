@@ -12,14 +12,17 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
 
+	lhnet "github.com/longhorn/go-common-libs/net"
+
 	"github.com/longhorn/longhorn-engine/pkg/backend/dynamic"
 	"github.com/longhorn/longhorn-engine/pkg/backend/file"
 	"github.com/longhorn/longhorn-engine/pkg/backend/remote"
 	"github.com/longhorn/longhorn-engine/pkg/controller"
 	"github.com/longhorn/longhorn-engine/pkg/controller/client"
-	controllerrpc "github.com/longhorn/longhorn-engine/pkg/controller/rpc"
 	"github.com/longhorn/longhorn-engine/pkg/types"
 	"github.com/longhorn/longhorn-engine/pkg/util"
+
+	controllerrpc "github.com/longhorn/longhorn-engine/pkg/controller/rpc"
 )
 
 func ControllerCmd() *cli.Command {
@@ -41,6 +44,10 @@ func ControllerCmd() *cli.Command {
 			&cli.StringFlag{
 				Name:  "frontend",
 				Value: "",
+			},
+			&cli.StringFlag{
+				Name:  "ip-family",
+				Usage: "IP family for new iSCSI attachments: ipv4, ipv6, or empty for the default",
 			},
 			&cli.StringSliceFlag{
 				Name:  "enable-backend",
@@ -132,6 +139,11 @@ func startController(c *cli.Command) error {
 	fileSyncHTTPClientTimeout := c.Int("file-sync-http-client-timeout")
 	engineInstanceName := c.String("engine-instance-name")
 
+	ipFamily, err := lhnet.ParseIPFamily(c.String("ip-family"))
+	if err != nil {
+		return errors.Wrap(err, "invalid --ip-family")
+	}
+
 	size := c.String("size")
 	if size == "" {
 		return errors.New("size is required")
@@ -188,7 +200,7 @@ func startController(c *cli.Command) error {
 
 	var frontend types.Frontend
 	if frontendName != "" {
-		f, err := controller.NewFrontend(frontendName, iscsiTargetRequestTimeout)
+		f, err := controller.NewFrontend(frontendName, iscsiTargetRequestTimeout, ipFamily)
 		if err != nil {
 			return errors.Wrapf(err, "failed to find frontend: %s", frontendName)
 		}
@@ -203,12 +215,16 @@ func startController(c *cli.Command) error {
 		logrus.WithError(err).Warn("Failed to unfreeze filesystem")
 	}
 
-	logrus.Infof("Creating volume %v controller with iSCSI target request timeout %v and engine to replica(s) timeout %v",
-		volumeName, iscsiTargetRequestTimeout, engineReplicaTimeoutShort)
+	logFamily := string(ipFamily)
+	if ipFamily == lhnet.IPFamilyUnspecified {
+		logFamily = "default"
+	}
+	logrus.Infof("Creating volume %v controller with iSCSI target request timeout %v, engine to replica(s) timeout %v, and IP family %v",
+		volumeName, iscsiTargetRequestTimeout, engineReplicaTimeoutShort, logFamily)
 	control := controller.NewController(volumeName, dynamic.New(factories), frontend, isUpgrade, disableRevCounter,
 		salvageRequested, unmapMarkSnapChainRemoved, iscsiTargetRequestTimeout, engineReplicaTimeoutShort,
 		engineReplicaTimeoutLong, types.DataServerProtocol(dataServerProtocol), fileSyncHTTPClientTimeout,
-		snapshotMaxCount, snapshotMaxSize, rebuildSyncConcurrentLimit)
+		snapshotMaxCount, snapshotMaxSize, rebuildSyncConcurrentLimit, ipFamily)
 
 	// need to wait for Shutdown() completion
 	control.ShutdownWG.Add(1)

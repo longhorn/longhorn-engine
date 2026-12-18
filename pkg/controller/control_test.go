@@ -11,9 +11,12 @@ import (
 
 	. "gopkg.in/check.v1"
 
-	diskutil "github.com/longhorn/longhorn-engine/pkg/util/disk"
+	lhnet "github.com/longhorn/go-common-libs/net"
 
+	"github.com/longhorn/longhorn-engine/pkg/frontend/tgt"
 	"github.com/longhorn/longhorn-engine/pkg/types"
+
+	diskutil "github.com/longhorn/longhorn-engine/pkg/util/disk"
 )
 
 func Test(t *testing.T) { TestingT(t) }
@@ -1164,4 +1167,39 @@ func (s *TestSuite) TestAlignedWriteWaitsForUnalignedWriteInWOMode(c *C) {
 	<-unalignedDone
 	<-alignedDone
 	c.Assert(len(store.writes), Equals, 2)
+}
+
+// TestNewController checks that the controller keeps the IP family, and that
+// StartFrontend creates the frontend again with the family that NewFrontend
+// gives to that frontend type.
+func (s *TestSuite) TestNewController(c *C) {
+	timeout := 542 * time.Second
+	tests := []struct {
+		name     string
+		frontend string
+		family   lhnet.IPFamily
+		want     lhnet.IPFamily
+		// wantFrontend is the family of the created tgt frontend.
+		wantFrontend lhnet.IPFamily
+	}{
+		{name: "blockdev default", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyUnspecified, want: lhnet.IPFamilyUnspecified, wantFrontend: lhnet.IPFamilyUnspecified},
+		{name: "blockdev ipv4", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv4, want: lhnet.IPFamilyIPv4, wantFrontend: lhnet.IPFamilyIPv4},
+		{name: "blockdev ipv6", frontend: types.EngineFrontendBlockDev, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6, wantFrontend: lhnet.IPFamilyIPv6},
+		{name: "iscsi ipv6", frontend: types.EngineFrontendISCSI, family: lhnet.IPFamilyIPv6, want: lhnet.IPFamilyIPv6, wantFrontend: lhnet.IPFamilyUnspecified},
+	}
+	for _, tt := range tests {
+		comment := Commentf("%s", tt.name)
+		startup, err := NewFrontend(tt.frontend, timeout, tt.family)
+		c.Assert(err, IsNil, comment)
+		controller := NewController("volume", nil, startup, false, false, false, false,
+			timeout, 8*time.Second, 16*time.Second, types.DataServerProtocolTCP, 5, 250, 0, 5, tt.family)
+		c.Assert(controller.ipFamily, Equals, tt.want, comment)
+		c.Assert(controller.frontend, Equals, startup, comment)
+		// Emulate a fully stopped frontend. With no replicas, StartFrontend
+		// configures it without any host/iSCSI operations.
+		controller.frontend = nil
+		c.Assert(controller.StartFrontend(tt.frontend), IsNil, comment)
+		want := tgt.New(tt.frontend, defaultScsiTimeout, defaultIscsiAbortTimeout, timeout, tt.wantFrontend)
+		c.Assert(controller.frontend, DeepEquals, want, comment)
+	}
 }

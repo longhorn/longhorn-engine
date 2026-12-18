@@ -36,6 +36,15 @@ func GetIPToHost() (string, error) {
 	return getIPToHost(os.Getenv(lhnet.EnvPodIP), getHostDefaultIP)
 }
 
+// GetIPToHostByFamily is GetIPToHost with an IP family. For IPv4 or IPv6, it
+// returns an address on the POD_IP interface, or an error if there is none.
+func GetIPToHostByFamily(family lhnet.IPFamily) (string, error) {
+	if family == lhnet.IPFamilyUnspecified {
+		return GetIPToHost()
+	}
+	return lhnet.GetClusterNetworkIPByFamily(family)
+}
+
 func getIPToHost(podIP string, getDefaultIP func() (string, error)) (string, error) {
 	if podIP != "" {
 		ip := net.ParseIP(podIP)
