@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
@@ -13,6 +16,7 @@ import (
 	butil "github.com/longhorn/backupstore/util"
 
 	"github.com/longhorn/longhorn-engine/pkg/backingfile"
+	"github.com/longhorn/longhorn-engine/pkg/types"
 
 	diskutil "github.com/longhorn/longhorn-engine/pkg/util/disk"
 )
@@ -30,6 +34,13 @@ type BackupStatus struct {
 	State         ProgressState
 	IsIncremental bool
 	IsOpened      bool
+
+	// The baseline of the backed-up snapshot that OpenSnapshot records and
+	// checkSnapshotUnchanged compares: the descriptor of the snapshot file
+	// that the backup reads, its mtime, and the status of the metadata file.
+	snapshotFile  types.DiffDisk
+	snapshotMtime syscall.Timespec
+	snapshotMeta  os.FileInfo
 }
 
 func NewBackup(name, volumeID, snapID string, backingFile *backingfile.BackingFile) *BackupStatus {
@@ -88,7 +99,7 @@ func (rb *BackupStatus) HasSnapshot(snapID, volumeID string) bool {
 	return to >= 0
 }
 
-func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
+func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) (err error) {
 	id := diskutil.GenerateSnapshotDiskName(snapID)
 	rb.lock.Lock()
 	defer rb.lock.Unlock()
@@ -100,17 +111,104 @@ func (rb *BackupStatus) OpenSnapshot(snapID, volumeID string) error {
 	if err != nil {
 		return errors.Wrap(err, "cannot get working directory")
 	}
+	// The metadata file is checked before the open, so that a change of the
+	// snapshot during the open is not taken into the baseline.
+	snapshotMeta, err := os.Stat(filepath.Join(dir, id+diskutil.DiskMetadataSuffix))
+	if err != nil {
+		return errors.Wrapf(err, "failed to get the status of the metadata file of snapshot %v", id)
+	}
 	r, err := NewReadOnly(context.Background(), dir, id, rb.backingFile)
 	if err != nil {
 		return err
+	}
+	defer func() {
+		if err != nil {
+			if errClose := r.Close(); errClose != nil {
+				logrus.WithError(errClose).Warnf("Failed to close snapshot %v", id)
+			}
+		}
+	}()
+	// A snapshot that is already marked as removed can have been pruned or
+	// trimmed before the baseline, which the checks then cannot see.
+	if disk, ok := r.diskData[id]; ok && disk.Removed {
+		return snapshotChangedError(r.diskPath(id), "the snapshot is marked as removed")
+	}
+
+	var snapshotFile types.DiffDisk
+	if index := r.findDisk(id); index > 0 {
+		snapshotFile = r.volume.files[index]
+	}
+	snapshotMtime, err := getFileMtime(snapshotFile)
+	if err != nil {
+		return errors.Wrapf(err, "failed to get the mtime of snapshot file %v", r.diskPath(id))
 	}
 
 	rb.replica = r
 	rb.volumeID = volumeID
 	rb.SnapshotID = id
 	rb.IsOpened = true
+	rb.snapshotFile = snapshotFile
+	rb.snapshotMtime = snapshotMtime
+	rb.snapshotMeta = snapshotMeta
 
 	return nil
+}
+
+func getFileMtime(file types.DiffDisk) (syscall.Timespec, error) {
+	if file == nil {
+		return syscall.Timespec{}, fmt.Errorf("the file is not open")
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(file.Fd()), &st); err != nil {
+		return syscall.Timespec{}, err
+	}
+	return st.Mtim, nil
+}
+
+// checkSnapshotUnchanged returns an error when the backed-up snapshot changed
+// after OpenSnapshot (longhorn/longhorn#14724), so that the backup fails
+// instead of storing data that is not the data of the snapshot.
+//
+// A purge (coalesce or prune) or a trim of the snapshot writes into or punches
+// the file that the backup reads, which changes its mtime. Before that, the
+// purge or trim marks the snapshot as removed, which rewrites its metadata
+// file. A purge of the parent also rewrites it. The files of the chain that
+// are older than the snapshot can change the data that the backup reads only
+// after the snapshot is marked as removed.
+func (rb *BackupStatus) checkSnapshotUnchanged() error {
+	snapshotPath := rb.replica.diskPath(rb.SnapshotID)
+
+	mtime, err := getFileMtime(rb.snapshotFile)
+	if err != nil {
+		return errors.Wrapf(err, "failed to get the mtime of snapshot file %v", snapshotPath)
+	}
+	if mtime != rb.snapshotMtime {
+		return snapshotChangedError(snapshotPath, fmt.Sprintf("the mtime changed from %v to %v",
+			formatTimespec(rb.snapshotMtime), formatTimespec(mtime)))
+	}
+
+	meta, err := os.Stat(snapshotPath + diskutil.DiskMetadataSuffix)
+	if os.IsNotExist(err) {
+		return snapshotChangedError(snapshotPath, "the metadata file does not exist")
+	}
+	if err != nil {
+		return errors.Wrapf(err, "failed to get the status of the metadata file of snapshot file %v", snapshotPath)
+	}
+	if !os.SameFile(meta, rb.snapshotMeta) || !meta.ModTime().Equal(rb.snapshotMeta.ModTime()) {
+		return snapshotChangedError(snapshotPath, "the metadata file changed")
+	}
+
+	return nil
+}
+
+func snapshotChangedError(snapshotPath, reason string) error {
+	return fmt.Errorf("snapshot file %v of the backup chain changed during the backup (%v); "+
+		"a snapshot deletion, purge, or trim during the backup is the possible cause, run the backup again",
+		snapshotPath, reason)
+}
+
+func formatTimespec(ts syscall.Timespec) string {
+	return time.Unix(ts.Unix()).UTC().Format(time.RFC3339Nano)
 }
 
 func (rb *BackupStatus) assertOpen(id, volumeID string) error {
@@ -138,8 +236,11 @@ func (rb *BackupStatus) ReadSnapshot(snapID, volumeID string, start int64, data 
 		return err
 	}
 
-	_, err := rb.replica.ReadAt(data, start)
-	return err
+	if _, err := rb.replica.ReadAt(data, start); err != nil {
+		return err
+	}
+	// The backupstore saves the backup right after the last read.
+	return rb.checkSnapshotUnchanged()
 }
 
 func (rb *BackupStatus) CloseSnapshot(snapID, volumeID string) error {
@@ -212,6 +313,12 @@ func (rb *BackupStatus) CompareSnapshot(snapID, compareSnapID, volumeID string, 
 				mappings.Mappings = append(mappings.Mappings, mapping)
 			}
 		}
+	}
+
+	// A purge or a trim of the snapshot after OpenSnapshot can have changed
+	// the mappings, and an empty delta has no read to check.
+	if err := rb.checkSnapshotUnchanged(); err != nil {
+		return nil, err
 	}
 
 	return mappings, nil
