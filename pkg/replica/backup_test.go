@@ -7,12 +7,13 @@ import (
 	"path"
 	"time"
 
+	. "gopkg.in/check.v1"
+
 	"github.com/longhorn/sparse-tools/sparse"
 
 	"github.com/longhorn/longhorn-engine/pkg/backingfile"
 	"github.com/longhorn/longhorn-engine/pkg/types"
 	"github.com/longhorn/longhorn-engine/pkg/util"
-	. "gopkg.in/check.v1"
 
 	diskutil "github.com/longhorn/longhorn-engine/pkg/util/disk"
 )
@@ -554,4 +555,210 @@ func (s *TestSuite) TestBackupOldestSnapshotPurged(c *C) {
 
 	c.Assert(rb.ReadSnapshot("003", volume, mappings.Mappings[1].Offset, data), IsNil)
 	c.Assert(data, DeepEquals, sectors(1, 1, 0, 0))
+}
+
+// TestCompareSnapshotEmptyDelta tests longhorn/longhorn#14724: CompareSnapshot
+// of an incremental backup with an empty delta fails when the snapshot changes
+// after OpenSnapshot.
+func (s *TestSuite) TestCompareSnapshotEmptyDelta(c *C) {
+	const (
+		volume    = "test"
+		snap      = "002"
+		compare   = "001"
+		blockSize = 4 * b
+	)
+	snapshotPath := `.*volume-snap-002\.img of the backup chain changed during the backup`
+
+	testCases := []struct {
+		name string
+		// withChild creates snapshot 003, the child of 002, before the backup.
+		withChild bool
+		// change runs after OpenSnapshot and before CompareSnapshot.
+		change  func(r *Replica)
+		wantErr string
+	}{
+		{
+			name:   "no change",
+			change: func(r *Replica) {},
+		},
+		{
+			name:   "purge of the oldest snapshot, which the backup does not read",
+			change: func(r *Replica) { purgeSnapshot(c, r, "000") },
+		},
+		{
+			name:    "purge of the snapshot prunes it",
+			change:  func(r *Replica) { purgeSnapshot(c, r, snap) },
+			wantErr: snapshotPath + `.*`,
+		},
+		// Without the check, the coalesce makes CompareSnapshot return the
+		// blocks of the child as the delta of the snapshot.
+		{
+			name:      "purge of the snapshot coalesces its child into it",
+			withChild: true,
+			change:    func(r *Replica) { purgeSnapshot(c, r, snap) },
+			wantErr:   snapshotPath + `.*`,
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("case: %v", tc.name)
+		func() {
+			dir := c.MkDir()
+			c.Assert(os.Chdir(dir), IsNil)
+			r, err := New(context.Background(), 8*b, bs, dir, nil, true, false, 250, 0, false, false, types.ReplicaStateInitial, 8*b, "")
+			c.Assert(err, IsNil)
+			defer func() { c.Assert(r.Close(), IsNil) }()
+
+			// 000 has sectors 0-3, 001 has sectors 4-7, and 002 has no data.
+			// 003 and the volume head have sectors 0-7.
+			for _, w := range []struct {
+				val           byte
+				first, number int
+				snapshot      string
+			}{
+				{1, 0, 4, "000"},
+				{2, 4, 4, "001"},
+				{0, 0, 0, "002"},
+				{3, 0, 8, "003"},
+			} {
+				if w.snapshot == "003" && !tc.withChild {
+					break
+				}
+				if w.number > 0 {
+					_, err = r.WriteAt(sectors(bytes.Repeat([]byte{w.val}, w.number)...), int64(w.first*b))
+					c.Assert(err, IsNil)
+				}
+				c.Assert(r.Snapshot(w.snapshot, true, util.Now(), nil), IsNil)
+			}
+			_, err = r.WriteAt(sectors(5, 5, 5, 5, 5, 5, 5, 5), 0)
+			c.Assert(err, IsNil)
+
+			rb := NewBackup("", volume, snap, nil)
+			c.Assert(rb.OpenSnapshot(snap, volume), IsNil)
+			defer func() { c.Assert(rb.CloseSnapshot(snap, volume), IsNil) }()
+
+			// 002 has no data, so CompareSnapshot with its parent 001 returns no
+			// mapping, and no ReadSnapshot runs.
+			tc.change(r)
+			mappings, err := rb.CompareSnapshot(snap, compare, volume, blockSize)
+			if tc.wantErr != "" {
+				c.Assert(err, ErrorMatches, tc.wantErr)
+			} else {
+				c.Assert(err, IsNil)
+				c.Assert(mappings.Mappings, HasLen, 0)
+			}
+		}()
+	}
+}
+
+// TestReadSnapshotWithBackingFile tests longhorn/longhorn#14724: ReadSnapshot
+// returns the backing file data for the sectors without data in any snapshot.
+// A purge of the oldest snapshot does not fail the backup or change its data,
+// but a purge of the snapshot fails the backup.
+func (s *TestSuite) TestReadSnapshotWithBackingFile(c *C) {
+	const (
+		volume    = "test"
+		snap      = "002"
+		blockSize = 4 * b
+	)
+	snapshotPath := `.*volume-snap-002\.img of the backup chain changed during the backup`
+
+	testCases := []struct {
+		name string
+		// withChild creates snapshot 003, the child of 002, before the backup.
+		withChild bool
+		// change runs after the read of the first block.
+		change  func(r *Replica)
+		wantErr string
+	}{
+		{
+			name:   "no change",
+			change: func(r *Replica) {},
+		},
+		{
+			name:   "purge of the oldest snapshot",
+			change: func(r *Replica) { purgeSnapshot(c, r, "000") },
+		},
+		{
+			name:    "purge of the snapshot prunes it",
+			change:  func(r *Replica) { purgeSnapshot(c, r, snap) },
+			wantErr: snapshotPath + `.*`,
+		},
+		{
+			name:      "purge of the snapshot coalesces its child into it",
+			withChild: true,
+			change:    func(r *Replica) { purgeSnapshot(c, r, snap) },
+			wantErr:   snapshotPath + `.*`,
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("case: %v", tc.name)
+		func() {
+			backingDir := c.MkDir()
+			f, err := NewTestBackingFile(path.Join(backingDir, "backing"))
+			c.Assert(err, IsNil)
+			defer func() { c.Assert(f.Close(), IsNil) }()
+			buf := make([]byte, 8*b)
+			fill(buf, 9)
+			_, err = f.Write(buf)
+			c.Assert(err, IsNil)
+			backing := &backingfile.BackingFile{
+				Path: "backing",
+				Disk: f,
+			}
+
+			dir := c.MkDir()
+			c.Assert(os.Chdir(dir), IsNil)
+			r, err := New(context.Background(), 8*b, bs, dir, backing, true, false, 250, 0, false, false, types.ReplicaStateInitial, 8*b, "")
+			c.Assert(err, IsNil)
+			defer func() { c.Assert(r.Close(), IsNil) }()
+
+			// The backing file has sectors 0-7, 000 has sectors 0-1, 001 has
+			// sectors 4-5, and 002 has sectors 2 and 6. 003 and the volume head
+			// have sectors 0-7. The backup reads sectors 3 and 7 from the
+			// backing file.
+			for _, w := range []struct {
+				val      byte
+				sectors  []int
+				snapshot string
+			}{
+				{1, []int{0, 1}, "000"},
+				{2, []int{4, 5}, "001"},
+				{3, []int{2, 6}, "002"},
+				{4, []int{0, 1, 2, 3, 4, 5, 6, 7}, "003"},
+			} {
+				if w.snapshot == "003" && !tc.withChild {
+					break
+				}
+				for _, sector := range w.sectors {
+					_, err = r.WriteAt(sectors(w.val), int64(sector*b))
+					c.Assert(err, IsNil)
+				}
+				c.Assert(r.Snapshot(w.snapshot, true, util.Now(), nil), IsNil)
+			}
+			_, err = r.WriteAt(sectors(5, 5, 5, 5, 5, 5, 5, 5), 0)
+			c.Assert(err, IsNil)
+
+			rb := NewBackup("", volume, snap, backing)
+			c.Assert(rb.OpenSnapshot(snap, volume), IsNil)
+			defer func() { c.Assert(rb.CloseSnapshot(snap, volume), IsNil) }()
+
+			mappings, err := rb.CompareSnapshot(snap, "", volume, blockSize)
+			c.Assert(err, IsNil)
+			c.Assert(mappings.Mappings, HasLen, 2)
+
+			data := make([]byte, blockSize)
+			c.Assert(rb.ReadSnapshot(snap, volume, mappings.Mappings[0].Offset, data), IsNil)
+			c.Assert(data, DeepEquals, sectors(1, 1, 3, 9))
+
+			tc.change(r)
+			data = make([]byte, blockSize)
+			err = rb.ReadSnapshot(snap, volume, mappings.Mappings[1].Offset, data)
+			if tc.wantErr != "" {
+				c.Assert(err, ErrorMatches, tc.wantErr)
+			} else {
+				c.Assert(err, IsNil)
+				c.Assert(data, DeepEquals, sectors(2, 2, 3, 9))
+			}
+		}()
+	}
 }
