@@ -1076,3 +1076,43 @@ def test_backup_type(grpc_replica1, grpc_replica2,      # NOQA
         cleanup_replica(grpc_replica1)
         cleanup_replica(grpc_replica2)
         cleanup_controller(grpc_controller)
+
+def test_encrypted_backup_restore(grpc_replica1, grpc_replica2,  # NOQA
+                                  grpc_controller, backup_targets):  # NOQA
+    import base64
+    address = grpc_controller.address
+    key = base64.b64encode(b"0" * 32).decode()
+    old_secret = os.environ.get("LONGHORN_BACKUP_ENCRYPTION_SECRET")
+    old_key = os.environ.get("LONGHORN_BACKUP_ENCRYPTION_KEY")
+
+    try:
+        os.environ["LONGHORN_BACKUP_ENCRYPTION_SECRET"] = "enc-secret"
+        os.environ["LONGHORN_BACKUP_ENCRYPTION_KEY"] = key
+
+        for backup_target in backup_targets:
+            get_dev(grpc_replica1, grpc_replica2, grpc_controller)
+            snap = cmd.snapshot_create(address)
+            backup = cmd.backup_create(address, snap, backup_target)
+            info = cmd.backup_inspect(address, backup)
+            assert info["BackupEncryptionSecret"] == "enc-secret"
+
+            os.environ.pop("LONGHORN_BACKUP_ENCRYPTION_KEY")
+            with pytest.raises(subprocess.CalledProcessError):
+                restore_with_frontend(address, ENGINE_NAME, backup)
+
+            os.environ["LONGHORN_BACKUP_ENCRYPTION_KEY"] = key
+            restore_with_frontend(address, ENGINE_NAME, backup)
+
+            cmd.sync_agent_server_reset(address)
+            cleanup_controller(grpc_controller)
+            cleanup_replica(grpc_replica1)
+            cleanup_replica(grpc_replica2)
+    finally:
+        if old_secret is None:
+            os.environ.pop("LONGHORN_BACKUP_ENCRYPTION_SECRET", None)
+        else:
+            os.environ["LONGHORN_BACKUP_ENCRYPTION_SECRET"] = old_secret
+        if old_key is None:
+            os.environ.pop("LONGHORN_BACKUP_ENCRYPTION_KEY", None)
+        else:
+            os.environ["LONGHORN_BACKUP_ENCRYPTION_KEY"] = old_key

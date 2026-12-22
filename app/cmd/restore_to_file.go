@@ -13,6 +13,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"gopkg.in/cheggaaa/pb.v2"
 
+	butil "github.com/longhorn/backupstore/util"
 	lhexec "github.com/longhorn/go-common-libs/exec"
 	lhtypes "github.com/longhorn/go-common-libs/types"
 
@@ -81,12 +82,21 @@ func restore(url string, concurrentLimit int) error {
 	if err != nil {
 		return err
 	}
+	credential, err := butil.GetBackupCredential(backupURL)
+	if err != nil {
+		return err
+	}
+	encryption, err := backupstore.NewEncryptionConfig(credential)
+	if err != nil {
+		return err
+	}
 	restoreObj := replica.NewRestore(BackupFilePath, "", backupURL, requestedBackupName)
 	config := &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        restoreObj,
 		Filename:        BackupFilePath,
 		ConcurrentLimit: int32(concurrentLimit),
+		Encryption:      encryption,
 	}
 
 	if err := backupstore.RestoreDeltaBlockBackup(context.Background(), config); err != nil {
