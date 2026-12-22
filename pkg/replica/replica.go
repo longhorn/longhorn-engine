@@ -729,14 +729,38 @@ func (r *Replica) encodeToFile(obj interface{}, file string) (rollbackFunc func(
 	}
 
 	if err := json.NewEncoder(f).Encode(&obj); err != nil {
+		f.Close()
 		return rollbackFunc, err
+	}
+
+	// Sync the tmp file before renaming it over the target. Without this,
+	// a power loss can journal the rename while the file data is still in
+	// the page cache, leaving an empty (0-byte) metadata file that makes
+	// the replica unopenable.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return rollbackFunc, errors.Wrapf(err, "failed to sync the tmp file for file %v", r.diskPath(file))
 	}
 
 	if err := f.Close(); err != nil {
 		return rollbackFunc, err
 	}
 
-	return rollbackFunc, os.Rename(r.diskPath(tmpFileName), r.diskPath(file))
+	if err := os.Rename(r.diskPath(tmpFileName), r.diskPath(file)); err != nil {
+		return rollbackFunc, err
+	}
+
+	// Sync the directory so the rename itself survives a crash.
+	dir, err := os.Open(filepath.Dir(r.diskPath(file)))
+	if err != nil {
+		return rollbackFunc, errors.Wrapf(err, "failed to open the directory of file %v for syncing", r.diskPath(file))
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return rollbackFunc, errors.Wrapf(err, "failed to sync the directory of file %v", r.diskPath(file))
+	}
+
+	return rollbackFunc, nil
 }
 
 func (r *Replica) nextFile(parsePattern *regexp.Regexp, pattern, parent string) (string, error) {

@@ -1624,3 +1624,25 @@ func readReplicaDiskPrefix(c *C, r *Replica, name string, buf []byte) {
 	c.Assert(err, IsNil)
 	c.Assert(n, Equals, len(buf))
 }
+
+func (s *TestSuite) TestEncodeToFile(c *C) {
+	dir := c.MkDir()
+	r := &Replica{dir: dir}
+
+	_, err := r.encodeToFile(map[string]string{"Name": "volume-head-001.img"}, "volume-head-001.img.meta")
+	c.Assert(err, IsNil)
+
+	content, err := os.ReadFile(path.Join(dir, "volume-head-001.img.meta"))
+	c.Assert(err, IsNil)
+	c.Assert(string(content), Equals, "{\"Name\":\"volume-head-001.img\"}\n")
+
+	_, err = os.Stat(path.Join(dir, "volume-head-001.img.meta"+tmpFileSuffix))
+	c.Assert(os.IsNotExist(err), Equals, true)
+
+	// Overwriting an existing metadata file replaces its content.
+	_, err = r.encodeToFile(map[string]string{"Name": "volume-head-002.img"}, "volume-head-001.img.meta")
+	c.Assert(err, IsNil)
+	content, err = os.ReadFile(path.Join(dir, "volume-head-001.img.meta"))
+	c.Assert(err, IsNil)
+	c.Assert(string(content), Equals, "{\"Name\":\"volume-head-002.img\"}\n")
+}
