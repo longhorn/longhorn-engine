@@ -2,6 +2,7 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/longhorn/backupstore/types"
@@ -157,5 +158,34 @@ func GetBackupCredential(backupURL string) (map[string]string, error) {
 		return nil, err
 	}
 
-	return getCredentialFromEnvVars(backupType)
+	credential, err := getCredentialFromEnvVars(backupType)
+	if err != nil {
+		return nil, err
+	}
+	if credential == nil {
+		credential = map[string]string{}
+	}
+
+	// Encryption credentials are request-scoped and apply to every backup target,
+	// including NFS which otherwise has no storage-provider env vars. They are
+	// collected into the credential map only and must never be written back into
+	// the process environment by SetupCredential.
+	if err := copyBackupEncryptionEnvToCredential(credential); err != nil {
+		return nil, err
+	}
+	return credential, nil
+}
+
+func copyBackupEncryptionEnvToCredential(credential map[string]string) error {
+	secret := os.Getenv(types.BackupEncryptionSecret)
+	key := os.Getenv(types.BackupEncryptionKey)
+	if secret == "" && key == "" {
+		return nil
+	}
+	if secret == "" || key == "" {
+		return fmt.Errorf("both %s and %s must be set", types.BackupEncryptionSecret, types.BackupEncryptionKey)
+	}
+	credential[types.BackupEncryptionSecret] = secret
+	credential[types.BackupEncryptionKey] = key
+	return nil
 }

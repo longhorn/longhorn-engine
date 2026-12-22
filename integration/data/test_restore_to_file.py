@@ -332,3 +332,37 @@ def test_restore_to_file_without_backing_file(backup_targets,  # NOQA
         cleanup_controller(grpc_controller)
         cleanup_replica(grpc_replica1)
         cleanup_replica(grpc_replica2)
+
+def test_encrypted_restore_to_file(grpc_replica1, grpc_replica2,  # NOQA
+                                   grpc_controller, backup_targets):  # NOQA
+    import base64
+    address = grpc_controller.address
+    key = base64.b64encode(b"0" * 32).decode()
+    old_secret = os.environ.get("LONGHORN_BACKUP_ENCRYPTION_SECRET")
+    old_key = os.environ.get("LONGHORN_BACKUP_ENCRYPTION_KEY")
+
+    try:
+        os.environ["LONGHORN_BACKUP_ENCRYPTION_SECRET"] = "enc-secret"
+        os.environ["LONGHORN_BACKUP_ENCRYPTION_KEY"] = key
+
+        for backup_target in backup_targets:
+            get_dev(grpc_replica1, grpc_replica2, grpc_controller)
+            snap = cmd.snapshot_create(address)
+            backup = create_backup(address, snap, backup_target)
+            cmd.restore_to_file(address, backup["URL"], "",
+                                file(OUTPUT_FILE_RAW), IMAGE_FORMAT_RAW)
+            assert os.path.exists(file(OUTPUT_FILE_RAW))
+
+            cmd.sync_agent_server_reset(address)
+            cleanup_controller(grpc_controller)
+            cleanup_replica(grpc_replica1)
+            cleanup_replica(grpc_replica2)
+    finally:
+        if old_secret is None:
+            os.environ.pop("LONGHORN_BACKUP_ENCRYPTION_SECRET", None)
+        else:
+            os.environ["LONGHORN_BACKUP_ENCRYPTION_SECRET"] = old_secret
+        if old_key is None:
+            os.environ.pop("LONGHORN_BACKUP_ENCRYPTION_KEY", None)
+        else:
+            os.environ["LONGHORN_BACKUP_ENCRYPTION_KEY"] = old_key

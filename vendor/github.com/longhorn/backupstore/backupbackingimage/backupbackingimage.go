@@ -508,7 +508,7 @@ func restoreBlock(ctx context.Context, bsDriver backupstore.BackupStoreDriver, b
 
 func restoreBlockToFile(ctx context.Context, bsDriver backupstore.BackupStoreDriver, backingImageFile *os.File, decompression string, blk common.BlockMapping) error {
 	blkFile := getBackingImageBlockFilePath(blk.BlockChecksum)
-	r, err := backupstore.DecompressAndVerifyWithFallback(ctx, bsDriver, blkFile, decompression, blk.BlockChecksum)
+	r, err := backupstore.ReadUnencryptedBlockWithFallback(ctx, bsDriver, blkFile, decompression, blk.BlockChecksum)
 	if err != nil {
 		return err
 	}
