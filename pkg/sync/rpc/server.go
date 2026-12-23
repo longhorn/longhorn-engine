@@ -18,8 +18,10 @@ import (
 	"github.com/moby/sys/reexec"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"k8s.io/client-go/util/flowcontrol"
 
@@ -1353,20 +1355,60 @@ func (s *SyncAgentServer) SnapshotPurge(ctx context.Context, req *emptypb.Empty)
 	return &emptypb.Empty{}, nil
 }
 
+// SnapshotRemoveLocal removes one snapshot of the replica: it marks the snapshot as removed and then coalesces it into its only child, as a purge does.
+// Other snapshots are not touched, even if they are system generated. It returns after the snapshot is removed.
+// A rebuild uses it to replay on the replica to rebuild a purge that the healthy replicas did while the replica was away (longhorn/longhorn#11113).
+//
+// The caller relies on the status code to know whether the removal may still be running.
+// A removal that was started and has ended with an error returns codes.Aborted, which the gRPC transport never produces on its own.
+// A refused call returns codes.FailedPrecondition. Any other code, codes.Unknown included, tells nothing about the removal.
+func (s *SyncAgentServer) SnapshotRemoveLocal(ctx context.Context, req *enginerpc.SnapshotRemoveLocalRequest) (*emptypb.Empty, error) {
+	if req.Name == "" {
+		return nil, fmt.Errorf("snapshot name is required")
+	}
+
+	// Use the purge lock so this cannot run at the same time as a purge or another removal.
+	// The caller must tell this apart from an error of the removal itself:
+	// here the removal did not start and another one may be running.
+	if err := s.PreparePurge(); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	var removeErr error
+	defer func() {
+		s.finishPurgeWithStatus(removeErr)
+	}()
+
+	logrus.Infof("Removing snapshot %v locally", req.Name)
+	if removeErr = s.markSnapshotAsRemoved(req.Name); removeErr != nil {
+		return nil, status.Error(codes.Aborted, removeErr.Error())
+	}
+	if removeErr = s.processRemoveSnapshot(req.Name); removeErr != nil {
+		return nil, status.Error(codes.Aborted, removeErr.Error())
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+// finishPurgeWithStatus records the result of a purge or a local snapshot removal in the purge status and then
+// releases the purge flag, so a reader of the status never sees the state in_progress without a purge running.
+func (s *SyncAgentServer) finishPurgeWithStatus(err error) {
+	s.PurgeStatus.Lock()
+	if err != nil {
+		s.PurgeStatus.Error = err.Error()
+		s.PurgeStatus.State = types.ProcessStateError
+	} else {
+		s.PurgeStatus.State = types.ProcessStateComplete
+	}
+	s.PurgeStatus.Unlock()
+
+	if err := s.FinishPurge(); err != nil {
+		logrus.WithError(err).Error("Could not mark finish purge")
+	}
+}
+
 func (s *SyncAgentServer) purgeSnapshots() (err error) {
 	defer func() {
-		s.PurgeStatus.Lock()
-		if err != nil {
-			s.PurgeStatus.Error = err.Error()
-			s.PurgeStatus.State = types.ProcessStateError
-		} else {
-			s.PurgeStatus.State = types.ProcessStateComplete
-		}
-		s.PurgeStatus.Unlock()
-
-		if err := s.FinishPurge(); err != nil {
-			logrus.WithError(err).Error("Could not mark finish purge")
-		}
+		s.finishPurgeWithStatus(err)
 	}()
 
 	replicaClient, err := replicaclient.NewReplicaClient(s.replicaAddress, s.volumeName, s.instanceName)
