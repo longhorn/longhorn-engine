@@ -728,15 +728,57 @@ func (r *Replica) encodeToFile(obj interface{}, file string) (rollbackFunc func(
 		return rollbackFunc, errors.Wrapf(err, "failed to create the tmp file for file %v", r.diskPath(file))
 	}
 
+	if err := encodeAndSync(f, obj); err != nil {
+		return rollbackFunc, err
+	}
+
+	if err := os.Rename(r.diskPath(tmpFileName), r.diskPath(file)); err != nil {
+		return rollbackFunc, err
+	}
+
+	// The file is already replaced and the callers cannot roll that back, so a failure here is only logged.
+	if err := syncDir(filepath.Dir(r.diskPath(file))); err != nil {
+		logrus.WithError(err).Warnf("Failed to sync the directory of file %v", r.diskPath(file))
+	}
+
+	return rollbackFunc, nil
+}
+
+// encodeAndSync writes obj to f, flushes f to the disk and closes it.
+// Without the flush, a power loss after the rename in encodeToFile can leave the renamed file empty.
+func encodeAndSync(f *os.File, obj any) (err error) {
+	defer func() {
+		errClose := f.Close()
+		err = types.CombineErrors(err, errClose)
+	}()
+
 	if err := json.NewEncoder(f).Encode(&obj); err != nil {
-		return rollbackFunc, err
+		return err
 	}
 
-	if err := f.Close(); err != nil {
-		return rollbackFunc, err
+	if err := f.Sync(); err != nil {
+		return errors.Wrapf(err, "failed to sync file %v", f.Name())
 	}
 
-	return rollbackFunc, os.Rename(r.diskPath(tmpFileName), r.diskPath(file))
+	return nil
+}
+
+// syncDir flushes the entries of dir to the disk, so that a file renamed into dir survives a power loss.
+func syncDir(dir string) (err error) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return errors.Wrapf(err, "failed to open directory %v for sync", dir)
+	}
+	defer func() {
+		errClose := d.Close()
+		err = types.CombineErrors(err, errClose)
+	}()
+
+	if err := d.Sync(); err != nil {
+		return errors.Wrapf(err, "failed to sync directory %v", dir)
+	}
+
+	return nil
 }
 
 func (r *Replica) nextFile(parsePattern *regexp.Regexp, pattern, parent string) (string, error) {
