@@ -359,6 +359,67 @@ func (s *TestSuite) TestSnapshotMetaWriteFailureRollback(c *C) {
 	}
 }
 
+func (s *TestSuite) TestEncodeToFile(c *C) {
+	dir, err := os.MkdirTemp("", "replica")
+	c.Assert(err, IsNil)
+	defer func() {
+		errRemove := os.RemoveAll(dir)
+		c.Assert(errRemove, IsNil)
+	}()
+	r := &Replica{dir: dir}
+
+	writeOldFile := func(file string) error { return os.WriteFile(file, []byte(`{"Name":"old"}`), 0644) }
+
+	testCases := []struct {
+		file         string
+		prepare      func(file string) error
+		failed       bool
+		expectedName string
+	}{
+		{file: "new.meta", expectedName: "new.meta"},
+		{file: "existing.meta", prepare: writeOldFile, expectedName: "existing.meta"},
+		{
+			// os.Rename() cannot replace a directory with a file
+			file:    "dir.meta",
+			prepare: func(file string) error { return os.Mkdir(file, 0755) },
+			failed:  true,
+		},
+		{
+			// The tmp file is a symlink to /dev/null, which takes the write but cannot be synced.
+			// The existing file must not be replaced then.
+			file: "unsynced.meta",
+			prepare: func(file string) error {
+				if err := writeOldFile(file); err != nil {
+					return err
+				}
+				return os.Symlink(os.DevNull, file+tmpFileSuffix)
+			},
+			failed:       true,
+			expectedName: "old",
+		},
+	}
+	for _, tc := range testCases {
+		if tc.prepare != nil {
+			c.Assert(tc.prepare(r.diskPath(tc.file)), IsNil)
+		}
+
+		rollbackFunc, err := r.encodeToFile(&disk{Name: tc.file}, tc.file)
+		c.Assert(err != nil, Equals, tc.failed, Commentf("file %v: %v", tc.file, err))
+		c.Assert(rollbackFunc == nil, Equals, tc.failed)
+
+		_, err = os.Lstat(r.diskPath(tc.file + tmpFileSuffix))
+		c.Assert(os.IsNotExist(err), Equals, true)
+
+		if tc.expectedName != "" {
+			var d disk
+			c.Assert(r.unmarshalFile(tc.file, &d), IsNil)
+			c.Assert(d.Name, Equals, tc.expectedName)
+		}
+	}
+
+	c.Assert(syncDir(r.diskPath("missing")), ErrorMatches, ".*failed to open directory.*")
+}
+
 func (s *TestSuite) TestRevert(c *C) {
 	dir, err := os.MkdirTemp("", "replica")
 	c.Assert(err, IsNil)
