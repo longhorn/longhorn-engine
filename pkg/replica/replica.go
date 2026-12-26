@@ -919,10 +919,15 @@ func (r *Replica) markDiskAsRemoved(name string) error {
 	if stat, err := os.Stat(r.diskPath(name + diskutil.DiskMetadataSuffix)); err != nil || stat.IsDir() {
 		return fmt.Errorf("cannot find disk metafile %v", name+diskutil.DiskMetadataSuffix)
 	}
+	removed := disk.Removed
 	disk.Removed = true
 	r.diskData[name] = disk
-	_, err := r.encodeToFile(disk, name+diskutil.DiskMetadataSuffix)
-	return err
+	if _, err := r.encodeToFile(disk, name+diskutil.DiskMetadataSuffix); err != nil {
+		// The mark is not on the disk, so the disk must not be taken as removed in memory either.
+		disk.Removed = removed
+		return err
+	}
+	return nil
 }
 
 func (r *Replica) rmDisk(name string) error {
@@ -1460,7 +1465,7 @@ func (r *Replica) UnmapAt(length uint32, offset int64) (n int, err error) {
 			if len(r.diskChildrenMap[disk.Name]) > 1 {
 				break
 			}
-			if r.unmapMarkDiskChainRemoved {
+			if r.unmapMarkDiskChainRemoved && !disk.Removed {
 				if err := r.markDiskAsRemoved(disk.Name); err != nil {
 					return 0, errors.Wrapf(err, "failed to mark snapshot disk %v as removed before unmap", disk.Name)
 				}

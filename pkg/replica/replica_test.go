@@ -1538,6 +1538,82 @@ func (s *TestSuite) TestUnmapMarkDiskRemoved(c *C) {
 	c.Assert(r.activeDiskData[1].Name, Equals, "volume-snap-000.img")
 	c.Assert(r.activeDiskData[1].Removed, Equals, false)
 	c.Assert(r.activeDiskData[1].Parent, Equals, "")
+
+	// Another unmap must not rewrite the meta files of the disks that are already marked as removed
+	removedDiskMetaFiles := map[string]os.FileInfo{}
+	for _, name := range []string{"volume-snap-002b.img", "volume-snap-001b.img"} {
+		removedDiskMetaFiles[name], err = os.Stat(r.diskPath(name + diskutil.DiskMetadataSuffix))
+		c.Assert(err, IsNil)
+	}
+
+	_, err = r.UnmapAt(0, 0)
+	c.Assert(err, IsNil)
+
+	for name, before := range removedDiskMetaFiles {
+		after, err := os.Stat(r.diskPath(name + diskutil.DiskMetadataSuffix))
+		c.Assert(err, IsNil)
+		c.Assert(os.SameFile(before, after), Equals, true)
+		c.Assert(r.diskData[name].Removed, Equals, true)
+	}
+}
+
+func (s *TestSuite) TestUnmapMarkDiskRemovedFailure(c *C) {
+	snap := "volume-snap-000.img"
+
+	testCases := []struct {
+		name string
+		mark func(r *Replica) error
+	}{
+		{
+			name: "mark by unmap",
+			mark: func(r *Replica) error {
+				_, err := r.UnmapAt(0, 0)
+				return err
+			},
+		},
+		{
+			name: "mark by MarkDiskAsRemoved",
+			mark: func(r *Replica) error {
+				return r.MarkDiskAsRemoved(snap)
+			},
+		},
+	}
+	for _, tc := range testCases {
+		c.Logf("Test case: %s", tc.name)
+
+		dir, err := os.MkdirTemp("", "replica")
+		c.Assert(err, IsNil)
+
+		// The revision counter is disabled, because a failed unmap does not wait for the revision counter update it requested
+		r, err := New(context.Background(), 9, 3, dir, nil, true, true, 250, 0, false, false, types.ReplicaStateInitial, 9, "")
+		c.Assert(err, IsNil)
+
+		err = r.Snapshot("000", true, getNow(), nil)
+		c.Assert(err, IsNil)
+
+		// encodeToFile() writes <file>.tmp first; a directory in its place makes the meta write fail
+		err = os.Mkdir(r.diskPath(snap+diskutil.DiskMetadataSuffix+tmpFileSuffix), 0755)
+		c.Assert(err, IsNil)
+
+		err = tc.mark(r)
+		c.Assert(err, ErrorMatches, "(?s).*failed to create the tmp file.*")
+		c.Assert(r.diskData[snap].Removed, Equals, false)
+
+		// The mark is not on the disk, so the next unmap must write it instead of taking the disk as removed
+		_, err = r.UnmapAt(0, 0)
+		c.Assert(err, IsNil)
+		c.Assert(r.diskData[snap].Removed, Equals, true)
+
+		var d disk
+		err = r.unmarshalFile(snap+diskutil.DiskMetadataSuffix, &d)
+		c.Assert(err, IsNil)
+		c.Assert(d.Removed, Equals, true)
+
+		err = r.Close()
+		c.Assert(err, IsNil)
+		err = os.RemoveAll(dir)
+		c.Assert(err, IsNil)
+	}
 }
 
 func (s *TestSuite) TestUnmap(c *C) {
