@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 FROM golangci/golangci-lint:v2.16.0@sha256:8e228091f8898f4c47250baee41ec2a45efe3a4e8d34872a3d041b05ce86ff93 AS golangci-lint
 
-FROM registry.suse.com/bci/golang:1.26@sha256:f6f04957fbc16399c76b1e8266cc7d0f3b4a5434b824fb251d7e3ae559d6a910 AS base
+FROM registry.suse.com/bci/golang:1.26@sha256:5cf08cf5a9d3ca5e243c0e51af2380579bd6e882e253a86b2a958135cd73ed4b AS base
 
 ARG TARGETARCH
 ARG SRC_BRANCH=master
