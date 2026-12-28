@@ -835,9 +835,9 @@ func awaitFrontendLifecycle(c *C, controller *Controller, op func() error, while
 	result := make(chan error, 1)
 	go func() { result <- op() }()
 	select {
-	case <-result:
+	case err := <-result:
 		controller.frontendLifecycleLock.Unlock()
-		c.Fatal("operation proceeded during the frontend startup")
+		c.Fatalf("operation proceeded during the frontend startup: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	if whileHeld != nil {
