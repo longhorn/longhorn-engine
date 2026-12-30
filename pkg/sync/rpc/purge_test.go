@@ -5,7 +5,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	. "gopkg.in/check.v1"
 
 	"github.com/longhorn/types/pkg/generated/enginerpc"
@@ -157,4 +160,52 @@ func (s *TestSuite) TestCoalesceInvalidatesChecksumBeforeChangingDisk(c *C) {
 		func(string) error { return nil }, func(string, string) error { return nil })
 	c.Assert(err, NotNil)
 	assertFileNotExist(c, parentChecksum)
+}
+
+// TestSnapshotRemoveLocalRecordsFailureInPurgeStatus verifies that a failed local snapshot removal leaves the terminal
+// state and the error in the purge status, not the state in_progress that PreparePurge sets, so a reader of the status
+// can tell that the removal has ended and failed.
+func (s *TestSuite) TestSnapshotRemoveLocalRecordsFailureInPurgeStatus(c *C) {
+	// Nothing listens on this replica address, so marking the snapshot as removed fails.
+	server := &SyncAgentServer{PurgeStatus: &PurgeStatus{}, replicaAddress: "127.0.0.1:1"}
+
+	_, err := server.SnapshotRemoveLocal(context.Background(), &enginerpc.SnapshotRemoveLocalRequest{Name: "volume-snap-000.img"})
+	c.Assert(err, NotNil)
+	// A removal that started and ended with an error is told apart from a refused or an unknown outcome by its code.
+	c.Assert(status.Code(err), Equals, codes.Aborted)
+
+	c.Assert(server.IsPurging(), Equals, false)
+	c.Assert(server.PurgeStatus.State, Equals, types.ProcessStateError)
+	c.Assert(server.PurgeStatus.Error, Not(Equals), "")
+	// The status holds the message of the failure, not the rpc error that carries it to the caller.
+	c.Assert(strings.Contains(server.PurgeStatus.Error, "rpc error: code = Aborted"), Equals, false)
+}
+
+// TestFinishPurgeWithStatusCompletesOnSuccess verifies the success side of the same bookkeeping.
+func (s *TestSuite) TestFinishPurgeWithStatusCompletesOnSuccess(c *C) {
+	server := &SyncAgentServer{PurgeStatus: &PurgeStatus{}}
+	c.Assert(server.PreparePurge(), IsNil)
+	c.Assert(server.PurgeStatus.State, Equals, types.ProcessStateInProgress)
+
+	server.finishPurgeWithStatus(nil)
+
+	c.Assert(server.IsPurging(), Equals, false)
+	c.Assert(server.PurgeStatus.State, Equals, types.ProcessStateComplete)
+	c.Assert(server.PurgeStatus.Error, Equals, "")
+}
+
+// TestSnapshotRemoveLocalIsRefusedWhileAnotherRemovalRuns verifies that a second call is refused with the code
+// FailedPrecondition while the sync agent is purging. The client gave up on a first call that is still folding, and
+// needs to tell this refusal from an error of the removal itself to know that the disk may still be written.
+func (s *TestSuite) TestSnapshotRemoveLocalIsRefusedWhileAnotherRemovalRuns(c *C) {
+	server := &SyncAgentServer{PurgeStatus: &PurgeStatus{}, replicaAddress: "127.0.0.1:1"}
+	c.Assert(server.PreparePurge(), IsNil)
+
+	_, err := server.SnapshotRemoveLocal(context.Background(), &enginerpc.SnapshotRemoveLocalRequest{Name: "volume-snap-000.img"})
+	c.Assert(err, NotNil)
+	c.Assert(status.Code(err), Equals, codes.FailedPrecondition)
+
+	// The refused call must not end the removal that is running.
+	c.Assert(server.IsPurging(), Equals, true)
+	c.Assert(server.PurgeStatus.State, Equals, types.ProcessStateInProgress)
 }

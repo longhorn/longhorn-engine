@@ -41,6 +41,7 @@ const (
 	SyncAgentService_SnapshotHashStatus_FullMethodName    = "/ptypes.SyncAgentService/SnapshotHashStatus"
 	SyncAgentService_SnapshotHashCancel_FullMethodName    = "/ptypes.SyncAgentService/SnapshotHashCancel"
 	SyncAgentService_SnapshotHashLockState_FullMethodName = "/ptypes.SyncAgentService/SnapshotHashLockState"
+	SyncAgentService_SnapshotRemoveLocal_FullMethodName   = "/ptypes.SyncAgentService/SnapshotRemoveLocal"
 )
 
 // SyncAgentServiceClient is the client API for SyncAgentService service.
@@ -68,6 +69,7 @@ type SyncAgentServiceClient interface {
 	SnapshotHashStatus(ctx context.Context, in *SnapshotHashStatusRequest, opts ...grpc.CallOption) (*SnapshotHashStatusResponse, error)
 	SnapshotHashCancel(ctx context.Context, in *SnapshotHashCancelRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	SnapshotHashLockState(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*SnapshotHashLockStateResponse, error)
+	SnapshotRemoveLocal(ctx context.Context, in *SnapshotRemoveLocalRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
 type syncAgentServiceClient struct {
@@ -267,6 +269,15 @@ func (c *syncAgentServiceClient) SnapshotHashLockState(ctx context.Context, in *
 	return out, nil
 }
 
+func (c *syncAgentServiceClient) SnapshotRemoveLocal(ctx context.Context, in *SnapshotRemoveLocalRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, SyncAgentService_SnapshotRemoveLocal_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SyncAgentServiceServer is the server API for SyncAgentService service.
 // All implementations must embed UnimplementedSyncAgentServiceServer
 // for forward compatibility
@@ -292,6 +303,7 @@ type SyncAgentServiceServer interface {
 	SnapshotHashStatus(context.Context, *SnapshotHashStatusRequest) (*SnapshotHashStatusResponse, error)
 	SnapshotHashCancel(context.Context, *SnapshotHashCancelRequest) (*emptypb.Empty, error)
 	SnapshotHashLockState(context.Context, *emptypb.Empty) (*SnapshotHashLockStateResponse, error)
+	SnapshotRemoveLocal(context.Context, *SnapshotRemoveLocalRequest) (*emptypb.Empty, error)
 	mustEmbedUnimplementedSyncAgentServiceServer()
 }
 
@@ -361,6 +373,9 @@ func (UnimplementedSyncAgentServiceServer) SnapshotHashCancel(context.Context, *
 }
 func (UnimplementedSyncAgentServiceServer) SnapshotHashLockState(context.Context, *emptypb.Empty) (*SnapshotHashLockStateResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SnapshotHashLockState not implemented")
+}
+func (UnimplementedSyncAgentServiceServer) SnapshotRemoveLocal(context.Context, *SnapshotRemoveLocalRequest) (*emptypb.Empty, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SnapshotRemoveLocal not implemented")
 }
 func (UnimplementedSyncAgentServiceServer) mustEmbedUnimplementedSyncAgentServiceServer() {}
 
@@ -753,6 +768,24 @@ func _SyncAgentService_SnapshotHashLockState_Handler(srv interface{}, ctx contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SyncAgentService_SnapshotRemoveLocal_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SnapshotRemoveLocalRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SyncAgentServiceServer).SnapshotRemoveLocal(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SyncAgentService_SnapshotRemoveLocal_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SyncAgentServiceServer).SnapshotRemoveLocal(ctx, req.(*SnapshotRemoveLocalRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SyncAgentService_ServiceDesc is the grpc.ServiceDesc for SyncAgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -843,6 +876,10 @@ var SyncAgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SnapshotHashLockState",
 			Handler:    _SyncAgentService_SnapshotHashLockState_Handler,
+		},
+		{
+			MethodName: "SnapshotRemoveLocal",
+			Handler:    _SyncAgentService_SnapshotRemoveLocal_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
