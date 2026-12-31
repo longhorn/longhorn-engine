@@ -235,6 +235,11 @@ func (c *Controller) addReplica(address string, snapshotRequired, creatingReplic
 // do so, Snapshot attempts to clean up and returns an error. If not shouldFreeze or if a mounted filesystem is not
 // detected on the volume's root partition, Snapshot does a best effort sync and takes a snapshot.
 func (c *Controller) Snapshot(inputName string, labels map[string]string, shouldFreeze bool) (name string, err error) {
+	// Keep the frontend stable from endpoint discovery through filesystem cleanup.
+	// Acquire the lifecycle lock before the controller lock, as startup/shutdown do.
+	c.frontendLifecycleLock.Lock()
+	defer c.frontendLifecycleLock.Unlock()
+
 	name = inputName
 	if name == "" {
 		name = lhutils.UUID()
