@@ -235,6 +235,15 @@ func (c *Controller) addReplica(address string, snapshotRequired, creatingReplic
 // do so, Snapshot attempts to clean up and returns an error. If not shouldFreeze or if a mounted filesystem is not
 // detected on the volume's root partition, Snapshot does a best effort sync and takes a snapshot.
 func (c *Controller) Snapshot(inputName string, labels map[string]string, shouldFreeze bool) (name string, err error) {
+	return c.snapshot(inputName, labels, shouldFreeze, lhns.Sync)
+}
+
+func (c *Controller) snapshot(inputName string, labels map[string]string, shouldFreeze bool, syncHost func() error) (name string, err error) {
+	// Keep the frontend stable from endpoint discovery through filesystem cleanup.
+	// Acquire the lifecycle lock before the controller lock, as startup/shutdown do.
+	c.frontendLifecycleLock.Lock()
+	defer c.frontendLifecycleLock.Unlock()
+
 	name = inputName
 	if name == "" {
 		name = lhutils.UUID()
@@ -254,7 +263,8 @@ func (c *Controller) Snapshot(inputName string, labels map[string]string, should
 	c.RLock()
 	// Check now to avoid freezing or syncing unnecessarily. Also check again later as originally designed.
 	err = c.canDoSnapshot()
-	if c.frontend != nil && c.frontend.FrontendName() == types.EngineFrontendBlockDev {
+	frontend := c.frontend
+	if frontend != nil && frontend.FrontendName() == types.EngineFrontendBlockDev {
 		// It is meaningless to try to freeze filesystems for a tgt-iscsi endpoint.
 		endpoint = c.Endpoint()
 	}
@@ -305,10 +315,29 @@ func (c *Controller) Snapshot(inputName string, labels map[string]string, should
 	if !frozen {
 		// Revert to the previous/default behavior of syncing before taking a snapshot.
 		log.Info("Requesting system sync before snapshot")
-		if err := lhns.Sync(); err != nil {
+		// Successful tryFreeze leaves neither a mount nor a freeze when
+		// frozen is false. Do not block frontend lifecycle on host-wide sync.
+		if mounted {
+			return "", errors.New("cannot sync while snapshot has an active bind mount")
+		}
+		c.frontendLifecycleLock.Unlock()
+		syncErr := func() error {
+			defer c.frontendLifecycleLock.Lock()
+			return syncHost()
+		}()
+		if syncErr != nil {
 			// Sync should never fail, so it is likely due to the nsenter. To maintain existing behavior, we do not
 			// refuse to take a snapshot if sync fails.
-			log.WithError(err).Errorf("WARNING: failed to sync before snapshot; continuing without freeze or sync")
+			log.WithError(syncErr).Errorf("WARNING: failed to sync before snapshot; continuing without freeze or sync")
+		}
+		// The frontend may have changed while sync ran. Revalidate under the
+		// lifecycle lock, then recheck the backend below as before.
+		c.RLock()
+		frontendChanged := c.frontend != frontend ||
+			(frontend != nil && frontend.FrontendName() == types.EngineFrontendBlockDev && c.Endpoint() != endpoint)
+		c.RUnlock()
+		if frontendChanged {
+			return "", errors.New("frontend changed during snapshot sync; retry snapshot")
 		}
 	}
 
@@ -1559,10 +1588,11 @@ func (c *Controller) cleanupDownFrontend() error {
 func (c *Controller) shutdownFrontend() error {
 	// Make sure writing data won't be blocked
 	c.RLock()
-	defer c.RUnlock()
+	frontend := c.frontend
+	c.RUnlock()
 
-	if c.frontend != nil {
-		return c.frontend.Shutdown()
+	if frontend != nil {
+		return frontend.Shutdown()
 	}
 	return nil
 }
