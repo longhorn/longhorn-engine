@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,5 +115,91 @@ func TestSnapshotWaitsForFrontendShutdown(t *testing.T) {
 	case <-endpointRead:
 	default:
 		t.Fatal("snapshot did not inspect frontend endpoint")
+	}
+}
+
+type lifecycleSnapshotBackend struct {
+	startupTestBackend
+	snapshots int
+}
+
+func (*lifecycleSnapshotBackend) GetSnapshotCountAndSizeUsage() (int, int, int64, error) {
+	return 0, 0, 0, nil
+}
+
+func (b *lifecycleSnapshotBackend) Snapshot(string, bool, string, map[string]string) error {
+	b.snapshots++
+	return nil
+}
+
+func newLifecycleSnapshotController() (*Controller, *lifecycleSnapshotBackend) {
+	b := &lifecycleSnapshotBackend{}
+	r := &replicator{}
+	r.AddBackend("test", b, types.RW)
+	return &Controller{
+		backend: r, snapshotMaxCount: 10,
+		replicas: []types.Replica{{Address: "test", Mode: types.RW}},
+	}, b
+}
+
+func TestSnapshotHostSyncDoesNotHoldLifecycleLock(t *testing.T) {
+	c, backend := newLifecycleSnapshotController()
+	shutdownCalled := false
+	c.frontend = &snapshotLifecycleTestFrontend{
+		endpoint: func() string { return "" },
+		shutdown: func() error { shutdownCalled = true; return nil },
+	}
+	called := false
+	name, err := c.snapshot("test", nil, false, func() error {
+		called = true
+		// The synthetic sync must not own lifecycle coordination.
+		if !c.frontendLifecycleLock.TryLock() {
+			t.Error("host sync held frontend lifecycle lock")
+			return nil
+		}
+		c.frontendLifecycleLock.Unlock()
+		return c.ShutdownFrontend()
+	})
+	if err != nil || name != "test" || !called || !shutdownCalled || backend.snapshots != 1 {
+		t.Errorf("unexpected result: name=%q err=%v sync=%v shutdown=%v snapshots=%d", name, err, called, shutdownCalled, backend.snapshots)
+	}
+}
+
+func TestSnapshotRevalidatesEndpointAfterSync(t *testing.T) {
+	c, backend := newLifecycleSnapshotController()
+	endpoint := "/dev/synthetic-original"
+	c.frontend = &snapshotLifecycleTestFrontend{endpoint: func() string { return endpoint }}
+	_, err := c.snapshot("test", nil, false, func() error {
+		endpoint = "/dev/synthetic-changed"
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "frontend changed") || backend.snapshots != 0 {
+		t.Fatalf("expected stale endpoint rejection, err=%v snapshots=%d", err, backend.snapshots)
+	}
+}
+
+func TestSnapshotSyncErrorRemainsBestEffort(t *testing.T) {
+	c, backend := newLifecycleSnapshotController()
+	name, err := c.snapshot("test", nil, false, func() error { return errors.New("mock sync failure") })
+	if err != nil || name != "test" || backend.snapshots != 1 {
+		t.Fatalf("expected successful snapshot after sync error, name=%q err=%v snapshots=%d", name, err, backend.snapshots)
+	}
+}
+
+func TestShutdownFrontendReleasesControllerReadLock(t *testing.T) {
+	c := &Controller{}
+	called := false
+	c.frontend = &snapshotLifecycleTestFrontend{
+		shutdown: func() error {
+			called = true
+			if !c.TryLock() {
+				return errors.New("shutdown callback could not acquire controller write lock")
+			}
+			c.Unlock()
+			return nil
+		},
+	}
+	if err := c.ShutdownFrontend(); err != nil || !called {
+		t.Fatalf("shutdown did not release controller read lock: %v", err)
 	}
 }
