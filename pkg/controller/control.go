@@ -1559,10 +1559,11 @@ func (c *Controller) cleanupDownFrontend() error {
 func (c *Controller) shutdownFrontend() error {
 	// Make sure writing data won't be blocked
 	c.RLock()
-	defer c.RUnlock()
+	frontend := c.frontend
+	c.RUnlock()
 
-	if c.frontend != nil {
-		return c.frontend.Shutdown()
+	if frontend != nil {
+		return frontend.Shutdown()
 	}
 	return nil
 }
