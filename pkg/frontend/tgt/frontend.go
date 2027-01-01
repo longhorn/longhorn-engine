@@ -2,6 +2,7 @@ package tgt
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,7 +27,11 @@ const (
 type Tgt struct {
 	s *socket.Socket
 
-	isUp                      atomic.Bool
+	isUp atomic.Bool
+	// devLock protects the dev reference only, never a call on the device.
+	// Endpoint() runs without the controller locks that serialize Init() and
+	// Upgrade(), which replace the device.
+	devLock                   sync.RWMutex
 	dev                       longhorndev.DeviceService
 	frontendName              string
 	scsiTimeout               time.Duration
@@ -51,6 +56,18 @@ func New(frontendName string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequest
 	return t
 }
 
+func (t *Tgt) getDevice() longhorndev.DeviceService {
+	t.devLock.RLock()
+	defer t.devLock.RUnlock()
+	return t.dev
+}
+
+func (t *Tgt) setDevice(dev longhorndev.DeviceService) {
+	t.devLock.Lock()
+	defer t.devLock.Unlock()
+	t.dev = dev
+}
+
 func (t *Tgt) FrontendName() string {
 	return t.frontendName
 }
@@ -64,8 +81,8 @@ func (t *Tgt) Init(name string, size, sectorSize int64) error {
 	if err != nil {
 		return err
 	}
-	t.dev = dev
-	if err := t.dev.InitDevice(); err != nil {
+	t.setDevice(dev)
+	if err := dev.InitDevice(); err != nil {
 		return err
 	}
 
@@ -79,7 +96,7 @@ func (t *Tgt) Startup(rwu types.ReaderWriterUnmapperAt) error {
 		return err
 	}
 
-	if err := t.dev.Start(); err != nil {
+	if err := t.getDevice().Start(); err != nil {
 		return err
 	}
 
@@ -93,10 +110,11 @@ func (t *Tgt) Startup(rwu types.ReaderWriterUnmapperAt) error {
 }
 
 func (t *Tgt) StartInitiatorAndWaitForDeviceReady() error {
-	if t.dev == nil {
+	dev := t.getDevice()
+	if dev == nil {
 		return fmt.Errorf("cannot wait for frontend device readiness: device is not initialized")
 	}
-	if err := t.dev.StartInitiatorAndWaitForDeviceReady(); err != nil {
+	if err := dev.StartInitiatorAndWaitForDeviceReady(); err != nil {
 		return err
 	}
 	// Report the block frontend as up only after the deferred readiness wait
@@ -112,8 +130,8 @@ func (t *Tgt) Shutdown() error {
 		logrus.WithError(err).Errorf("Failed to clean up frozen file system; will continue tgt shutdown")
 	}
 
-	if t.dev != nil {
-		if err := t.dev.Shutdown(); err != nil {
+	if dev := t.getDevice(); dev != nil {
+		if err := dev.Shutdown(); err != nil {
 			return err
 		}
 	}
@@ -134,7 +152,7 @@ func (t *Tgt) State() types.State {
 
 func (t *Tgt) Endpoint() string {
 	if t.isUp.Load() {
-		return t.dev.GetEndpoint()
+		return t.getDevice().GetEndpoint()
 	}
 	return ""
 }
@@ -144,9 +162,9 @@ func (t *Tgt) Upgrade(name string, size, sectorSize int64, rwu types.ReaderWrite
 	if err != nil {
 		return err
 	}
-	t.dev = dev
+	t.setDevice(dev)
 
-	if err := t.dev.PrepareUpgrade(); err != nil {
+	if err := dev.PrepareUpgrade(); err != nil {
 		return err
 	}
 
@@ -157,7 +175,7 @@ func (t *Tgt) Upgrade(name string, size, sectorSize int64, rwu types.ReaderWrite
 		return err
 	}
 
-	if err := t.dev.FinishUpgrade(); err != nil {
+	if err := dev.FinishUpgrade(); err != nil {
 		return err
 	}
 	if t.frontendName != types.EngineFrontendBlockDev {
@@ -178,8 +196,8 @@ func (t *Tgt) newDevice(name string, size int64) (longhorndev.DeviceService, err
 }
 
 func (t *Tgt) Expand(size int64) error {
-	if t.dev != nil {
-		return t.dev.Expand(size)
+	if dev := t.getDevice(); dev != nil {
+		return dev.Expand(size)
 	}
 	return nil
 }
