@@ -11,6 +11,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	lhnet "github.com/longhorn/go-common-libs/net"
+
 	"github.com/longhorn/go-iscsi-helper/iscsidev"
 	"github.com/longhorn/go-iscsi-helper/types"
 	"github.com/longhorn/go-iscsi-helper/util"
@@ -33,8 +35,12 @@ type LonghornDevice struct {
 	scsiTimeout               int64
 	iscsiAbortTimeout         int64
 	iscsiTargetRequestTimeout int64
+	options                   iscsidev.DeviceOptions
 
 	scsiDevice *iscsidev.Device
+	// deviceReady is set only after iSCSI discovery and createDev() both
+	// succeed, so retries do not accept a partially created device node.
+	deviceReady bool
 }
 
 type DeviceService interface {
@@ -47,6 +53,7 @@ type DeviceService interface {
 
 	InitDevice() error
 	Start() error
+	StartInitiatorAndWaitForDeviceReady() error
 	Shutdown() error
 	PrepareUpgrade() error
 	FinishUpgrade() error
@@ -59,10 +66,24 @@ type DeviceCreator interface {
 
 type LonghornDeviceCreator struct{}
 
+// NewDevice creates a Longhorn device with no IP family preference.
+//
+// Deprecated: use NewDeviceWithOptions.
 func (ldc *LonghornDeviceCreator) NewDevice(name string, size int64, frontend string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout int64) (DeviceService, error) {
+	return ldc.NewDeviceWithOptions(name, size, frontend, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout, iscsidev.DeviceOptions{})
+}
+
+// NewDeviceWithOptions is NewDevice with extra options, such as the IP family
+// of the iSCSI portal.
+func (ldc *LonghornDeviceCreator) NewDeviceWithOptions(name string, size int64, frontend string, scsiTimeout, iscsiAbortTimeout, iscsiTargetRequestTimeout int64, options iscsidev.DeviceOptions) (DeviceService, error) {
 	if name == "" || size == 0 {
 		return nil, fmt.Errorf("invalid parameter for creating Longhorn device")
 	}
+	family, err := lhnet.ParseIPFamily(string(options.IPFamily))
+	if err != nil {
+		return nil, err
+	}
+	options.IPFamily = family
 	dev := &LonghornDevice{
 		RWMutex:                   &sync.RWMutex{},
 		name:                      name,
@@ -70,6 +91,7 @@ func (ldc *LonghornDeviceCreator) NewDevice(name string, size int64, frontend st
 		scsiTimeout:               scsiTimeout,
 		iscsiAbortTimeout:         iscsiAbortTimeout,
 		iscsiTargetRequestTimeout: iscsiTargetRequestTimeout,
+		options:                   options,
 	}
 	if err := dev.SetFrontend(frontend); err != nil {
 		return nil, err
@@ -96,7 +118,7 @@ func (d *LonghornDevice) InitDevice() error {
 // call with lock hold
 func (d *LonghornDevice) initScsiDevice() error {
 	bsOpts := fmt.Sprintf("size=%v;request_timeout=%v", d.size, d.iscsiTargetRequestTimeout)
-	scsiDev, err := iscsidev.NewDevice(d.name, d.GetSocketPath(), "longhorn", bsOpts, d.scsiTimeout, d.iscsiAbortTimeout)
+	scsiDev, err := iscsidev.NewDeviceWithOptions(d.name, d.GetSocketPath(), "longhorn", bsOpts, d.scsiTimeout, d.iscsiAbortTimeout, d.options)
 	if err != nil {
 		return err
 	}
@@ -126,16 +148,12 @@ func (d *LonghornDevice) startScsiDevice(startScsiDevice bool) (err error) {
 			if d.scsiDevice == nil {
 				return fmt.Errorf("there is no iSCSI device during the frontend %v starts", d.frontend)
 			}
+			d.deviceReady = false
 			if err := d.scsiDevice.CreateTarget(); err != nil {
 				return err
 			}
-			if err := d.scsiDevice.StartInitator(); err != nil {
-				return err
-			}
-			if err := d.createDev(); err != nil {
-				return err
-			}
-			logrus.Infof("device %v: iSCSI device %s created", d.name, d.scsiDevice.KernelDevice.Name)
+			// Initiator discovery, configuration, and login run in StartInitiatorAndWaitForDeviceReady().
+			// Callers must release locks that prevent frontend I/O before calling it.
 		} else {
 			if err := d.scsiDevice.ReloadTargetID(); err != nil {
 				return err
@@ -143,6 +161,8 @@ func (d *LonghornDevice) startScsiDevice(startScsiDevice bool) (err error) {
 			if err := d.scsiDevice.ReloadInitiator(); err != nil {
 				return err
 			}
+			// Preserve the existing device node during live upgrade.
+			d.deviceReady = true
 			logrus.Infof("device %v: iSCSI device %s reloaded the target and the initiator", d.name, d.scsiDevice.KernelDevice.Name)
 		}
 
@@ -182,6 +202,8 @@ func (d *LonghornDevice) Shutdown() error {
 		return nil
 	}
 
+	// shutdownFrontend() removes the device node before steps that can fail.
+	d.deviceReady = false
 	if err := d.shutdownFrontend(); err != nil {
 		return err
 	}
@@ -189,6 +211,35 @@ func (d *LonghornDevice) Shutdown() error {
 	d.scsiDevice = nil
 	d.endpoint = ""
 
+	return nil
+}
+
+// StartInitiatorAndWaitForDeviceReady starts the initiator, discovers the iSCSI
+// device, and creates the /dev/longhorn/<volume> device node. Callers must release
+// locks that block frontend READ handling before calling it.
+func (d *LonghornDevice) StartInitiatorAndWaitForDeviceReady() error {
+	d.Lock()
+	defer d.Unlock()
+
+	if d.frontend != types.FrontendTGTBlockDev {
+		return nil
+	}
+	if d.scsiDevice == nil {
+		return fmt.Errorf("there is no iSCSI device during the frontend %v waits for device ready", d.frontend)
+	}
+	if d.deviceReady {
+		return nil
+	}
+
+	if err := d.scsiDevice.StartInitator(); err != nil {
+		return err
+	}
+	if err := d.createDev(); err != nil {
+		return err
+	}
+	d.deviceReady = true
+
+	logrus.Infof("device %v: iSCSI device %s created", d.name, d.scsiDevice.KernelDevice.Name)
 	return nil
 }
 
