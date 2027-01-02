@@ -1042,6 +1042,104 @@ func (s *TestSuite) TestStartFailureKeepsStartupState(c *C) {
 	}
 }
 
+type failingReadBackend struct{ removalTestBackend }
+
+func (b *failingReadBackend) ReadAt([]byte, int64) (int, error) { return 0, io.EOF }
+func (b *failingReadBackend) GetSnapshotCountAndSizeUsage() (int, int, int64, error) {
+	return 0, 0, 0, nil
+}
+
+// logoutTestFrontend emulates the iSCSI logout: the kernel removes the disk only
+// after the outstanding READ is answered.
+type logoutTestFrontend struct {
+	types.Frontend
+	controller *Controller
+	readErr    error
+}
+
+func (f *logoutTestFrontend) Shutdown() error {
+	_, f.readErr = f.controller.ReadAt(make([]byte, 512), 0)
+	return nil
+}
+
+func (s *TestSuite) TestShutdownFrontendAnswersFailedRead(c *C) {
+	for name, shutdown := range map[string]func(*Controller) error{
+		"ShutdownFrontend": (*Controller).ShutdownFrontend,
+		"Shutdown":         (*Controller).Shutdown,
+	} {
+		c.Logf("Test case: %s", name)
+		backend := &replicator{}
+		backend.AddBackend("test", &failingReadBackend{}, types.RW)
+		f := &logoutTestFrontend{}
+		controller := &Controller{
+			size:     4096,
+			frontend: f,
+			backend:  backend,
+			replicas: []types.Replica{{Address: "test", Mode: types.RW}},
+		}
+		f.controller = controller
+
+		result := make(chan error, 1)
+		go func() { result <- shutdown(controller) }()
+		c.Assert(awaitLifecycleResult(c, result), IsNil)
+		c.Assert(f.readErr, ErrorMatches, ".*EOF.*")
+	}
+}
+
+// deviceLockTestFrontend adds the device lock of the tgt frontend: Shutdown()
+// holds it during the logout, and Endpoint() waits for it.
+type deviceLockTestFrontend struct {
+	logoutTestFrontend
+	deviceLock     sync.RWMutex
+	endpointCalled chan struct{}
+	snapshotResult chan error
+}
+
+func (f *deviceLockTestFrontend) FrontendName() string { return types.EngineFrontendBlockDev }
+
+func (f *deviceLockTestFrontend) Endpoint() string {
+	close(f.endpointCalled)
+	f.deviceLock.RLock()
+	defer f.deviceLock.RUnlock()
+	return ""
+}
+
+func (f *deviceLockTestFrontend) Shutdown() error {
+	f.deviceLock.Lock()
+	defer f.deviceLock.Unlock()
+
+	// A snapshot request arrives during the logout, before the READ fails.
+	go func() {
+		_, err := f.controller.Snapshot("", nil, false)
+		f.snapshotResult <- err
+	}()
+	<-f.endpointCalled
+	return f.logoutTestFrontend.Shutdown()
+}
+
+func (s *TestSuite) TestShutdownFrontendWithConcurrentSnapshot(c *C) {
+	backend := &replicator{}
+	backend.AddBackend("test", &failingReadBackend{}, types.RW)
+	f := &deviceLockTestFrontend{
+		endpointCalled: make(chan struct{}),
+		snapshotResult: make(chan error, 1),
+	}
+	controller := &Controller{
+		size:     4096,
+		frontend: f,
+		backend:  backend,
+		replicas: []types.Replica{{Address: "test", Mode: types.RW}},
+	}
+	f.controller = controller
+
+	result := make(chan error, 1)
+	go func() { result <- controller.ShutdownFrontend() }()
+	c.Assert(awaitLifecycleResult(c, result), IsNil)
+	c.Assert(f.readErr, ErrorMatches, ".*EOF.*")
+	// The zero snapshotMaxCount rejects the snapshot before the host sync.
+	c.Assert(awaitLifecycleResult(c, f.snapshotResult), ErrorMatches, ".*snapshotMaxCount.*")
+}
+
 type slowSharedStore struct {
 	sync.Mutex
 	data []byte

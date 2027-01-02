@@ -254,11 +254,15 @@ func (c *Controller) Snapshot(inputName string, labels map[string]string, should
 	c.RLock()
 	// Check now to avoid freezing or syncing unnecessarily. Also check again later as originally designed.
 	err = c.canDoSnapshot()
-	if c.frontend != nil && c.frontend.FrontendName() == types.EngineFrontendBlockDev {
-		// It is meaningless to try to freeze filesystems for a tgt-iscsi endpoint.
-		endpoint = c.Endpoint()
-	}
+	frontend := c.frontend
 	c.RUnlock()
+	// Endpoint() waits for the frontend device lock, which a frontend shutdown
+	// holds during the iSCSI logout. Waiting for it under the controller lock
+	// would keep a failed I/O from taking Lock() in handleError().
+	if frontend != nil && frontend.FrontendName() == types.EngineFrontendBlockDev {
+		// It is meaningless to try to freeze filesystems for a tgt-iscsi endpoint.
+		endpoint = frontend.Endpoint()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1555,16 +1559,20 @@ func (c *Controller) cleanupDownFrontend() error {
 	return errors.Wrap(c.shutdownFrontend(), "failed to clean up previous frontend startup")
 }
 
-// shutdownFrontend requires the frontend lifecycle lock.
+// shutdownFrontend requires the frontend lifecycle lock, which keeps c.frontend
+// from being replaced during the shutdown.
 func (c *Controller) shutdownFrontend() error {
-	// Make sure writing data won't be blocked
 	c.RLock()
-	defer c.RUnlock()
+	frontend := c.frontend
+	c.RUnlock()
 
-	if c.frontend != nil {
-		return c.frontend.Shutdown()
+	if frontend == nil {
+		return nil
 	}
-	return nil
+
+	// Shut down outside the controller lock. The iSCSI logout waits for the
+	// in-flight I/O, and a failed I/O needs Lock() in handleError() to complete.
+	return frontend.Shutdown()
 }
 
 func (c *Controller) ShutdownFrontend() error {
